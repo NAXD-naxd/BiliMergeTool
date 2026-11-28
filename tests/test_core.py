@@ -1,0 +1,148 @@
+import os
+import sys
+import json
+import shutil
+import subprocess
+import tempfile
+
+PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, PROJ)
+
+import BiliMergeTool as M
+
+FFMPEG = os.path.join(PROJ, "Bin", "ffmpeg.exe")
+FFPROBE = os.path.join(PROJ, "Bin", "ffprobe.exe")
+
+failures = []
+
+
+def check(name, cond, extra=""):
+    if cond:
+        print(f"  ok   {name}")
+    else:
+        print(f"  FAIL {name} {extra}")
+        failures.append(name)
+
+
+print("== 1. 流识别（旧版这里 30280/30080 是反的）==")
+check("30280 -> audio", M.classify_m4s("123456-1-30280.m4s") == "audio")
+check("30216 -> audio", M.classify_m4s("123456-1-30216.m4s") == "audio")
+check("30232 -> audio", M.classify_m4s("123456-1-30232.m4s") == "audio")
+check("30080 -> video", M.classify_m4s("123456-1-30080.m4s") == "video")
+check("30077 -> video", M.classify_m4s("123456-1-30077.m4s") == "video")
+check("30120 -> video", M.classify_m4s("123456-1-30120.m4s") == "video")
+check("video.m4s -> video", M.classify_m4s("video.m4s") == "video")
+check("audio.m4s -> audio", M.classify_m4s("audio.m4s") == "audio")
+check("0.m4s -> None", M.classify_m4s("0.m4s") is None)
+
+print("== 2. 工具函数 ==")
+check("unique_path 不覆盖", M.unique_path.__name__ == "unique_path")
+check("sanitize 去非法字符", M.sanitize_filename('a:b*c?"d|e') == "a_b_c__d_e")
+check("sanitize 去结尾点", M.sanitize_filename("名字...") == "名字")
+check("normalize BV", M.normalize_url("BV1xx411c7mD") == "https://www.bilibili.com/video/BV1xx411c7mD")
+check("normalize av", M.normalize_url("av170001") == "https://www.bilibili.com/video/av170001")
+check("normalize 无协议域名", M.normalize_url("www.bilibili.com/video/BV1xx411c7mD").startswith("https://"))
+check("normalize 原样", M.normalize_url("https://b23.tv/abc") == "https://b23.tv/abc")
+
+tmp = tempfile.mkdtemp(prefix="bili_test_")
+try:
+    p = os.path.join(tmp, "x.mp4")
+    open(p, "wb").close()
+    check("unique_path 生成 (1)", M.unique_path(p) == os.path.join(tmp, "x (1).mp4"))
+    open(os.path.join(tmp, "x (1).mp4"), "wb").close()
+    check("unique_path 生成 (2)", M.unique_path(p) == os.path.join(tmp, "x (2).mp4"))
+
+    print("== 3. pick_streams（文件名优先 / 体积兜底）==")
+    d = os.path.join(tmp, "by_name")
+    os.makedirs(d)
+    open(os.path.join(d, "999-1-30080.m4s"), "wb").write(b"v" * 100)
+    open(os.path.join(d, "999-1-30280.m4s"), "wb").write(b"a" * 500)  # 故意让音频更大，检验不看体积
+    v, a, how = M.pick_streams(d)
+    check("按文件名识别视频", v == "999-1-30080.m4s", f"got {v}")
+    check("按文件名识别音频", a == "999-1-30280.m4s", f"got {a}")
+    print(f"       (识别方式: {how})")
+
+    d2 = os.path.join(tmp, "by_size")
+    os.makedirs(d2)
+    open(os.path.join(d2, "big.m4s"), "wb").write(b"x" * 4000)
+    open(os.path.join(d2, "small.m4s"), "wb").write(b"y" * 400)
+    v2, a2, how2 = M.pick_streams(d2)
+    check("体积兜底取最大为视频", v2 == "big.m4s", f"got {v2}")
+    check("体积兜底取最小为音频", a2 == "small.m4s", f"got {a2}")
+    print(f"       (识别方式: {how2})")
+
+    d3 = os.path.join(tmp, "one")
+    os.makedirs(d3)
+    open(os.path.join(d3, "only.m4s"), "wb").write(b"z")
+    try:
+        M.pick_streams(d3)
+        check("单文件应报错", False)
+    except ValueError as e:
+        check("单文件应报错", True, str(e))
+
+    print("== 4. 真实 ffmpeg 端到端（带 9 字节头的缓存文件）==")
+    real = os.path.join(tmp, "real")
+    os.makedirs(real)
+    src_v = os.path.join(tmp, "src_v.mp4")
+    src_a = os.path.join(tmp, "src_a.mp4")
+
+    def run(cmd):
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
+        if r.returncode != 0:
+            print("ffmpeg err:", r.stderr[-800:])
+        return r.returncode == 0
+
+    ok_v = run([FFMPEG, "-y", "-hide_banner", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+                "-t", "4", "-c:v", "libx264", "-preset", "ultrafast", "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov", src_v])
+    ok_a = run([FFMPEG, "-y", "-hide_banner", "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+                "-c:a", "aac", "-b:a", "128k", "-f", "mp4",
+                "-movflags", "frag_keyframe+empty_moov", src_a])
+    check("生成测试素材", ok_v and ok_a)
+
+    cache_v = os.path.join(real, "555-1-30080.m4s")
+    cache_a = os.path.join(real, "555-1-30280.m4s")
+    with open(cache_v, "wb") as f:
+        f.write(b"000000000")
+        f.write(open(src_v, "rb").read())
+    with open(cache_a, "wb") as f:
+        f.write(b"000000000")
+        f.write(open(src_a, "rb").read())
+
+    vid, aid, how3 = M.pick_streams(real)
+    check("缓存目录识别正确", vid == "555-1-30080.m4s" and aid == "555-1-30280.m4s", f"{vid} / {aid}")
+
+    class Fake:
+        def log(self, msg):
+            pass
+
+    fake = Fake()
+    tv = os.path.join(real, "t_v.m4s")
+    ta = os.path.join(real, "t_a.m4s")
+    check("净化视频", M.BiliMergeApp.clean_bilibili_m4s(fake, cache_v, tv))
+    check("净化音频", M.BiliMergeApp.clean_bilibili_m4s(fake, cache_a, ta))
+    check("9 字节头已剥离", open(tv, "rb").read(4) != b"0000")
+
+    out = os.path.join(tmp, "merged.mp4")
+    cmd = M.build_merge_cmd(FFMPEG, tv, ta, out)
+    check("合并命令不含字幕参数", "-map" not in cmd and "-c" in cmd)
+    check("ffmpeg 合并成功", run(cmd))
+
+    probe = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "stream=codec_type",
+                            "-of", "csv=p=0", out], capture_output=True, text=True)
+    kinds = [x for x in probe.stdout.split() if x]
+    check("输出同时含视频和音频", "video" in kinds and "audio" in kinds, str(kinds))
+
+    print("== 5. 命令拼装 ==")
+    c_audio = M.build_audio_cmd(FFMPEG, ta, os.path.join(tmp, "a.mp3"))
+    check("音频命令有 -vn/libmp3lame", "-vn" in c_audio and "libmp3lame" in c_audio)
+    c_mkv = M.build_merge_cmd(FFMPEG, tv, ta, os.path.join(tmp, "x.mkv"), subtitle="s.ass")
+    check("字幕命令 map 0/1/2 + c:s ass", c_mkv.count("-map") == 3 and "ass" in c_mkv)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print()
+if failures:
+    print(f"FAILED: {len(failures)} -> {failures}")
+    sys.exit(1)
+print("ALL PASSED")

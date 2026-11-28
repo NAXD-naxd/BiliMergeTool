@@ -1,0 +1,893 @@
+import os
+import sys
+import re
+import json
+import queue
+import shutil
+import ctypes
+import tempfile
+import subprocess
+import threading
+import requests
+import customtkinter as ctk
+from tkinter import filedialog, messagebox
+from PIL import Image
+
+try:
+    from winotify import Notification, audio
+    HAS_WINOTIFY = True
+except ImportError:
+    HAS_WINOTIFY = False
+
+APP_TITLE = "B站视频缓存工具"
+APP_VERSION = "3.1"
+APP_ID = "BiliMergeTool.Desktop"
+
+# B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
+# 音频：30216=64K / 30232=132K / 30280=192K / 30250、30251=杜比 / 30255=Hi-Res
+AUDIO_STREAM_IDS = ("30216", "30232", "30250", "30251", "30255", "30280")
+# 视频：30011=240P / 30016=360P / 30032=480P / 30064=720P / 30077=1080P+
+#       30080=1080P / 30112=1080P60 / 30120=4K / 30125、30126=HDR、杜比视界 / 30127=8K
+VIDEO_STREAM_IDS = ("30011", "30016", "30032", "30064", "30074", "30077",
+                    "30080", "30112", "30116", "30120", "30125", "30126", "30127")
+AUDIO_NAME_HINTS = ("audio", "音频")
+VIDEO_NAME_HINTS = ("video", "视频")
+TEMP_PREFIX = "temp_"
+
+_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_TIME_RE = re.compile(r"time=\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_YTDLP_PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+
+ctk.set_appearance_mode("System")
+ctk.set_default_color_theme("blue")
+
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except Exception:
+        pass
+
+
+def resource_path(relative_path):
+    """获取资源的绝对路径，兼容 PyInstaller 打包后的单文件/单目录模式"""
+    if hasattr(sys, '_MEIPASS'):
+        return os.path.join(sys._MEIPASS, relative_path)
+    return os.path.join(os.path.abspath("."), relative_path)
+
+
+def _get_startupinfo():
+    if sys.platform == "win32":
+        si = subprocess.STARTUPINFO()
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = subprocess.SW_HIDE
+        return si
+    return None
+
+
+def settings_path():
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "BiliMergeTool", "settings.json")
+
+
+def load_settings():
+    try:
+        with open(settings_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_settings(data):
+    try:
+        path = settings_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+def sanitize_filename(name):
+    """去掉 Windows 非法字符，以及结尾的点和空格"""
+    name = re.sub(r'[\\/:*?"<>|\r\n\t]', '_', name).strip()
+    name = name.rstrip(". ")
+    return name
+
+
+def unique_path(path):
+    """目标已存在时自动加 (1)、(2)……，不再静默覆盖"""
+    if not os.path.exists(path):
+        return path
+    base, ext = os.path.splitext(path)
+    i = 1
+    while os.path.exists(f"{base} ({i}){ext}"):
+        i += 1
+    return f"{base} ({i}){ext}"
+
+
+def classify_m4s(filename):
+    """按文件名里的流 ID / 关键字判断是音频还是视频，判断不出返回 None"""
+    low = filename.lower()
+    for sid in AUDIO_STREAM_IDS:
+        if sid in low:
+            return "audio"
+    for sid in VIDEO_STREAM_IDS:
+        if sid in low:
+            return "video"
+    for hint in AUDIO_NAME_HINTS:
+        if hint in low:
+            return "audio"
+    for hint in VIDEO_NAME_HINTS:
+        if hint in low:
+            return "video"
+    return None
+
+
+def pick_streams(folder):
+    """找出音视频两个 m4s 文件，返回 (视频文件名, 音频文件名, 识别方式说明)"""
+    try:
+        names = [f for f in os.listdir(folder)
+                 if f.lower().endswith('.m4s') and not f.startswith(TEMP_PREFIX)]
+    except OSError as e:
+        raise ValueError(f"无法读取文件夹: {e}")
+
+    if not names:
+        raise ValueError("未找到任何 .m4s 文件。")
+
+    sizes = {}
+    for f in names:
+        try:
+            sizes[f] = os.path.getsize(os.path.join(folder, f))
+        except OSError:
+            sizes[f] = 0
+
+    videos = [f for f in names if classify_m4s(f) == "video"]
+    audios = [f for f in names if classify_m4s(f) == "audio"]
+
+    if videos and audios:
+        video = max(videos, key=lambda f: sizes[f])
+        audio = max(audios, key=lambda f: sizes[f])
+        how = "文件名流ID" if len(names) == 2 else f"文件名流ID（{len(names)} 个文件）"
+        return video, audio, how
+
+    if len(names) < 2:
+        raise ValueError("文件数量不足，无法区分音视频。")
+
+    ordered = sorted(names, key=lambda f: sizes[f], reverse=True)
+    video, audio = ordered[0], ordered[-1]
+    if sizes[video] >= 2 * max(1, sizes[audio]):
+        return video, audio, "文件体积（视频明显更大）"
+    return video, audio, "文件体积（两者体积接近，如结果异常请改用带流ID的缓存目录）"
+
+
+def build_merge_cmd(ffmpeg_path, video, audio, output, subtitle=None):
+    """拼 ffmpeg 合并命令；有字幕时封装为带 ASS 字幕的 MKV"""
+    cmd = [ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-i", video, "-i", audio]
+    if subtitle:
+        cmd += ["-i", subtitle,
+                "-map", "0", "-map", "1", "-map", "2",
+                "-c", "copy", "-c:s", "ass", output]
+    else:
+        cmd += ["-c", "copy", output]
+    return cmd
+
+
+def build_audio_cmd(ffmpeg_path, audio, output, quality="2"):
+    return [ffmpeg_path, "-y", "-hide_banner", "-nostdin", "-i", audio,
+            "-vn", "-c:a", "libmp3lame", "-q:a", quality, output]
+
+
+def normalize_url(text):
+    """把裸 BV 号 / av 号 / 无协议链接补全成完整 URL"""
+    t = text.strip()
+    if not t:
+        return t
+    if re.fullmatch(r"[Bb][Vv][0-9A-Za-z]{10}", t):
+        return "https://www.bilibili.com/video/" + t
+    if re.fullmatch(r"[Aa][Vv]\d+", t):
+        return "https://www.bilibili.com/video/" + t
+    if re.match(r"^(www\.|b23\.tv|bilibili\.com|m\.bilibili\.com)", t, re.I):
+        return "https://" + t
+    return t
+
+
+def find_ytdlp():
+    """优先用 exe 同目录的 yt-dlp（方便自己更新），否则用内置的"""
+    try:
+        exe_dir = os.path.dirname(os.path.abspath(sys.executable))
+        external = os.path.join(exe_dir, "yt-dlp.exe")
+        if os.path.exists(external):
+            return external
+    except Exception:
+        pass
+    return resource_path(os.path.join("bin", "yt-dlp.exe"))
+
+
+def _hms_to_seconds(h, m, s):
+    return int(h) * 3600 + int(m) * 60 + float(s)
+
+
+class BiliMergeApp(ctk.CTk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"{APP_TITLE} v{APP_VERSION}")
+        self.geometry("680x740")
+        self.resizable(False, False)
+
+        try:
+            self.iconbitmap(resource_path("favicon.ico"))
+        except Exception:
+            pass
+
+        self.folder_path = ctk.StringVar()
+        self.output_name = ctk.StringVar(value="")
+        self.include_danmaku = ctk.BooleanVar(value=True)
+        self.extract_audio = ctk.BooleanVar(value=False)
+        self.use_custom_name = ctk.BooleanVar(value=False)
+        self.dl_merge = ctk.BooleanVar(value=True)
+        self.output_to_download = ctk.BooleanVar(value=False)
+
+        default_dl = os.path.join(os.path.expanduser("~"), "Desktop", "B站下载")
+        self.download_dir = ctk.StringVar(value=default_dl)
+
+        self.bg_image_ref = None
+        self.bg_label = ctk.CTkLabel(self, text="")
+        self.bg_label.place(x=0, y=0, relwidth=1, relheight=1)
+
+        self.log_queue = queue.Queue()
+        self.ui_queue = queue.Queue()
+
+        self._busy = False
+        self._proc = None
+        self._last_pct = -1
+        self._last_output_dir = ""
+
+        self._apply_settings(load_settings())
+        self.setup_ui()
+        self._save_settings()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(100, self._drain_queues)
+
+    # ================= 配置持久化 =================
+    def _apply_settings(self, data):
+        if not isinstance(data, dict):
+            return
+        dl = data.get("download_dir")
+        if isinstance(dl, str) and dl.strip():
+            self.download_dir.set(dl)
+        for key, var in (
+            ("dl_merge", self.dl_merge),
+            ("include_danmaku", self.include_danmaku),
+            ("extract_audio", self.extract_audio),
+            ("output_to_download", self.output_to_download),
+        ):
+            if key in data:
+                try:
+                    var.set(bool(data[key]))
+                except Exception:
+                    pass
+
+    def _save_settings(self):
+        save_settings({
+            "download_dir": self.download_dir.get(),
+            "dl_merge": bool(self.dl_merge.get()),
+            "include_danmaku": bool(self.include_danmaku.get()),
+            "extract_audio": bool(self.extract_audio.get()),
+            "output_to_download": bool(self.output_to_download.get()),
+        })
+
+    def setup_ui(self):
+        # --- 顶部标题区 ---
+        self.title_label = ctk.CTkLabel(self, text=APP_TITLE, font=ctk.CTkFont(size=24, weight="bold"), fg_color="transparent")
+        self.title_label.pack(pady=(15, 5))
+
+        # ================= 在线下载区 =================
+        self.frame_url = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_url.pack(fill="x", padx=20, pady=(10, 2))
+        self.entry_url = ctk.CTkEntry(self.frame_url, placeholder_text="在此粘贴B站视频链接、BV号或av号...", width=450)
+        self.entry_url.pack(side="left", padx=(0, 10))
+        self.entry_url.bind("<Return>", lambda e: self.start_download_thread())
+        self.btn_download = ctk.CTkButton(self.frame_url, text="📥 在线下载", width=100, command=self.start_download_thread)
+        self.btn_download.pack(side="left")
+
+        # 保存路径选择
+        self.frame_dl_path = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_dl_path.pack(fill="x", padx=20, pady=(2, 2))
+        self.entry_dl_path = ctk.CTkEntry(self.frame_dl_path, textvariable=self.download_dir, width=450, state="readonly")
+        self.entry_dl_path.pack(side="left", padx=(0, 10))
+        self.btn_dl_browse = ctk.CTkButton(self.frame_dl_path, text="📂 路径", width=100, fg_color="gray", command=self.select_download_dir)
+        self.btn_dl_browse.pack(side="left")
+
+        # 下载合并选项
+        self.frame_dl_options = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_dl_options.pack(fill="x", padx=20, pady=(2, 10))
+        self.chk_dl_merge = ctk.CTkCheckBox(self.frame_dl_options, text="下载后自动合并为MP4 (取消勾选则仅下载并转换音频为MP3)", variable=self.dl_merge)
+        self.chk_dl_merge.pack(side="left")
+
+        # 分割线
+        ctk.CTkLabel(self, text="——————————————————— 或者合并本地缓存 ———————————————————", text_color="gray", fg_color="transparent").pack(pady=5)
+
+        # ================= 本地缓存合并区 =================
+        self.frame_path = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_path.pack(fill="x", padx=20, pady=5)
+        self.entry_path = ctk.CTkEntry(self.frame_path, textvariable=self.folder_path, width=450, placeholder_text="请选择包含 .m4s 的文件夹...", state="readonly")
+        self.entry_path.pack(side="left", padx=(0, 10))
+        self.btn_browse = ctk.CTkButton(self.frame_path, text="📁 浏览", width=100, command=self.select_folder)
+        self.btn_browse.pack(side="left")
+
+        # --- 设置区（第一行：文件名） ---
+        self.frame_settings = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_settings.pack(fill="x", padx=20, pady=(10, 2))
+
+        self.lbl_name = ctk.CTkLabel(self.frame_settings, text="输出文件名:", fg_color="transparent")
+        self.lbl_name.pack(side="left")
+
+        self.entry_name = ctk.CTkEntry(
+            self.frame_settings,
+            textvariable=self.output_name,
+            width=250,
+            state="disabled",
+            text_color=("gray70", "gray50")
+        )
+        self.entry_name.pack(side="left", padx=(5, 10))
+
+        self.chk_custom_name = ctk.CTkCheckBox(self.frame_settings, text="自定义名称",
+                                               variable=self.use_custom_name, command=self.toggle_custom_name)
+        self.chk_custom_name.pack(side="left", padx=(0, 5))
+
+        # --- 设置区（第二行：处理选项） ---
+        self.frame_settings2 = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_settings2.pack(fill="x", padx=20, pady=(2, 6))
+
+        self.chk_danmaku = ctk.CTkCheckBox(self.frame_settings2, text="合并弹幕(MKV)", variable=self.include_danmaku)
+        self.chk_danmaku.pack(side="left", padx=(0, 15))
+
+        self.chk_audio = ctk.CTkCheckBox(self.frame_settings2, text="仅提取音频(MP3)", variable=self.extract_audio)
+        self.chk_audio.pack(side="left", padx=(0, 15))
+
+        self.chk_out_dir = ctk.CTkCheckBox(self.frame_settings2, text="输出到下载路径", variable=self.output_to_download)
+        self.chk_out_dir.pack(side="left")
+
+        # --- 操作按钮区 ---
+        self.frame_btns = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_btns.pack(pady=(6, 4))
+
+        self.btn_start = ctk.CTkButton(self.frame_btns, text="🚀 开始执行", font=ctk.CTkFont(size=16, weight="bold"), height=40, width=170, command=self.start_merge_thread)
+        self.btn_start.pack(side="left", padx=(0, 10))
+
+        self.btn_bg = ctk.CTkButton(self.frame_btns, text="🖼️ 换背景", height=40, width=90, fg_color="#555555", command=self.change_background)
+        self.btn_bg.pack(side="left", padx=5)
+
+        self.btn_reset_bg = ctk.CTkButton(self.frame_btns, text="🔙 还原", height=40, width=70, fg_color="#555555", command=self.reset_background)
+        self.btn_reset_bg.pack(side="left", padx=5)
+
+        self.btn_open = ctk.CTkButton(self.frame_btns, text="📂 打开目录", height=40, width=100, fg_color="#555555", command=self.open_output_dir)
+        self.btn_open.pack(side="left", padx=5)
+
+        # --- 进度条 ---
+        self.progress_bar = ctk.CTkProgressBar(self, height=8, corner_radius=4)
+        self.progress_bar.pack(fill="x", padx=20, pady=(2, 0))
+        self.progress_bar.set(0)
+
+        # --- 日志输出区 ---
+        self.log_box = ctk.CTkTextbox(self, height=190, width=620, font=("Consolas", 13), text_color="#00FF00", fg_color="#1E1E1E")
+        self.log_box.pack(padx=20, pady=(8, 18), fill="both", expand=True)
+        self.log("系统就绪。可自定义背景、在线下载或本地合并...\n")
+
+    # ================= 线程安全核心 =================
+    def _drain_queues(self):
+        while not self.ui_queue.empty():
+            fn = self.ui_queue.get_nowait()
+            try:
+                fn()
+            except Exception as e:
+                self.log(f"[❌] UI 回调异常: {e}")
+
+        while not self.log_queue.empty():
+            msg = self.log_queue.get_nowait()
+            self.log_box.insert("end", msg + "\n")
+            self.log_box.see("end")
+            if int(self.log_box.index('end-1c').split('.')[0]) > 2000:
+                self.log_box.delete("1.0", "500.0")
+
+        self.after(100, self._drain_queues)
+
+    def safe_ui(self, fn):
+        self.ui_queue.put(fn)
+
+    def log(self, message):
+        self.log_queue.put(message)
+
+    def set_progress(self, percent):
+        """进度百分比（0~100），1% 一档，避免刷爆 UI 队列"""
+        try:
+            pct = int(max(0.0, min(100.0, float(percent))))
+        except (TypeError, ValueError):
+            return
+        if pct == self._last_pct:
+            return
+        self._last_pct = pct
+        self.safe_ui(lambda: self.progress_bar.set(pct / 100.0))
+
+    def reset_progress(self):
+        self._last_pct = -1
+        self.safe_ui(lambda: self.progress_bar.set(0))
+
+    def show_notification(self, title, msg):
+        self.log(f"[🔔] {title}: {msg}")
+        if not HAS_WINOTIFY:
+            return
+        try:
+            toast = Notification(app_id=APP_ID, title=title, msg=msg, duration="short")
+            toast.set_audio(audio.Default, loop=False)
+            toast.show()
+        except Exception:
+            pass
+
+    # ================= 通用：跑 ffmpeg 并回传进度 =================
+    def _run_ffmpeg(self, cmd):
+        """跑 ffmpeg，按 stderr 里的 Duration/time= 推进度，返回 (returncode, 尾部输出)"""
+        tail = []
+        duration = None
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            startupinfo=_get_startupinfo(),
+            bufsize=1,
+        )
+        self._proc = proc
+        try:
+            for line in proc.stderr:
+                tail.append(line.rstrip())
+                if len(tail) > 60:
+                    del tail[0]
+                if duration is None:
+                    m = _DURATION_RE.search(line)
+                    if m:
+                        duration = _hms_to_seconds(*m.groups())
+                m2 = _TIME_RE.search(line)
+                if m2 and duration:
+                    cur = _hms_to_seconds(*m2.groups())
+                    self.set_progress(min(99.0, cur / duration * 100.0))
+            proc.wait()
+        finally:
+            self._proc = None
+        if proc.returncode == 0:
+            self.set_progress(100)
+        return proc.returncode, "\n".join(tail[-12:])
+
+    # ================= UI 交互 =================
+    def change_background(self):
+        img_path = filedialog.askopenfilename(title="选择背景图片", filetypes=[("Image files", "*.jpg *.jpeg *.png")])
+        if img_path:
+            try:
+                img = Image.open(img_path)
+                self.bg_label.configure(image=None)
+                self.bg_image_ref = ctk.CTkImage(light_image=img, dark_image=img, size=(680, 740))
+                self.bg_label.configure(image=self.bg_image_ref)
+                self.log("[✅] 背景图片已更换！")
+            except Exception as e:
+                self.log(f"[❌] 更换背景失败: {e}")
+
+    def reset_background(self):
+        self.bg_label.configure(image=None)
+        self.bg_image_ref = None
+        self.log("[✅] 背景已还原为默认纯色。")
+
+    def toggle_custom_name(self):
+        if self.use_custom_name.get():
+            self.entry_name.configure(state="normal", text_color=("black", "white"))
+            self.entry_name.focus()
+        else:
+            self.entry_name.configure(state="disabled", text_color=("gray70", "gray50"))
+            self.get_video_title_and_set()
+
+    def get_video_title_and_set(self):
+        folder = self.folder_path.get()
+        if not folder:
+            return
+        for info_file in ['.videoInfo', 'videoInfo.json']:
+            info_path = os.path.join(folder, info_file)
+            if os.path.exists(info_path):
+                try:
+                    with open(info_path, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                    try:
+                        data = json.loads(content)
+                        title = data.get("title", "")
+                    except json.JSONDecodeError:
+                        if content.startswith('000000000'):
+                            content = content[9:]
+                        match = re.search(r'"title"\s*:\s*"([^"]+)"', content)
+                        title = match.group(1) if match else ""
+
+                    if title:
+                        self.output_name.set(sanitize_filename(title))
+                        return
+                except Exception:
+                    pass
+        self.output_name.set("合并完成")
+
+    def select_folder(self):
+        folder = filedialog.askdirectory(title="请选择B站缓存文件夹")
+        if folder:
+            self.folder_path.set(folder)
+            self.log(f"[*] 已选择目录:\n{folder}\n")
+            self.get_video_title_and_set()
+            if self.use_custom_name.get():
+                self.output_name.set("")
+
+    def select_download_dir(self):
+        folder = filedialog.askdirectory(title="请选择视频保存位置")
+        if folder:
+            self.download_dir.set(folder)
+            self._save_settings()
+            self.log(f"[*] 下载路径已修改为:\n{folder}\n")
+
+    def open_output_dir(self):
+        target = self._last_output_dir or self.download_dir.get().strip() or self.folder_path.get()
+        if not target or not os.path.isdir(target):
+            messagebox.showinfo("提示", "还没有可打开的输出目录。")
+            return
+        try:
+            os.startfile(target)
+        except Exception as e:
+            messagebox.showwarning("提示", f"打开目录失败: {e}")
+
+    # ================= 在线下载逻辑 =================
+    def start_download_thread(self):
+        url = normalize_url(self.entry_url.get())
+        if not url:
+            return messagebox.showwarning("提示", "请先粘贴链接！")
+        if self._busy:
+            return messagebox.showwarning("提示", "还有任务在进行中，请稍候。")
+
+        out_dir = self.download_dir.get().strip()
+        merge_av = bool(self.dl_merge.get())
+
+        self._busy = True
+        self.btn_download.configure(state="disabled", text="⏳ 下载中...")
+        self.log("\n--- 开始在线下载 ---")
+        threading.Thread(target=self.run_download, args=(url, out_dir, merge_av), daemon=True).start()
+
+    def run_download(self, url, download_dir, merge_av):
+        try:
+            ytdlp_path = find_ytdlp()
+            ffmpeg_path = resource_path(os.path.join("bin", "ffmpeg.exe"))
+
+            if not os.path.exists(ytdlp_path):
+                self.log(f"[❌] 找不到 yt-dlp.exe！\n路径: {ytdlp_path}")
+                return
+
+            if not os.path.exists(ffmpeg_path):
+                self.log(f"[❌] 找不到内置 FFmpeg！\n路径: {ffmpeg_path}")
+                return
+
+            if not os.path.exists(download_dir):
+                os.makedirs(download_dir)
+
+            self.log(f"[*] 正在解析: {url}")
+            self.reset_progress()
+
+            base_cmd = [ytdlp_path, "--no-playlist", "--newline"]
+            out_template = os.path.join(download_dir, "%(title)s.%(ext)s")
+
+            if merge_av:
+                self.log("[*] 模式：下载最高画质并合并为 MP4")
+                cmd = base_cmd + ["-f", "bv+ba/b", "--merge-output-format", "mp4",
+                                  "--ffmpeg-location", ffmpeg_path,
+                                  "-o", out_template, "--", url]
+            else:
+                self.log("[*] 模式：下载最高音质音频并转换为 MP3")
+                cmd = base_cmd + ["-f", "ba", "-x", "--audio-format", "mp3",
+                                  "--ffmpeg-location", ffmpeg_path,
+                                  "-o", out_template, "--", url]
+
+            process = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                startupinfo=_get_startupinfo(),
+                bufsize=1,
+            )
+            self._proc = process
+            last_logged = -100
+
+            for line in process.stdout:
+                m = _YTDLP_PCT_RE.search(line)
+                if m:
+                    pct = float(m.group(1))
+                    self.set_progress(pct)
+                    if pct - last_logged >= 10:
+                        last_logged = pct
+                        self.log(f"[*] 下载进度 {pct:.1f}%")
+                elif "[ExtractAudio]" in line:
+                    self.log("[*] yt-dlp 正在调用 ffmpeg 转换 MP3...")
+                elif "[Merger]" in line:
+                    self.log("[*] yt-dlp 正在合并音视频流...")
+                elif "[error]" in line.lower() or "ERROR:" in line:
+                    self.log(f"[!] {line.strip()[:160]}")
+
+            process.wait()
+            self._proc = None
+
+            if process.returncode == 0:
+                self.set_progress(100)
+                self.log("[🎉] 下载成功！")
+                self._last_output_dir = download_dir
+                self.show_notification("下载完成", "文件已成功下载到指定文件夹！")
+            else:
+                self.log("[❌] 下载失败。")
+        except Exception as e:
+            self.log(f"[❌] 下载异常: {e}")
+        finally:
+            self._busy = False
+            self.safe_ui(self.reset_download_btn)
+            self.safe_ui(lambda: self.progress_bar.set(0))
+
+    def reset_download_btn(self):
+        self.btn_download.configure(state="normal", text="📥 在线下载")
+
+    # ================= 本地合并逻辑 =================
+    def clean_bilibili_m4s(self, input_path, output_path):
+        """去掉 B站缓存文件开头 9 字节的 '000000000'（有就剥，没有就原样复制）"""
+        try:
+            with open(input_path, 'rb') as f_in:
+                header = f_in.read(9)
+                with open(output_path, 'wb') as f_out:
+                    if header != b'000000000':
+                        f_out.write(header)
+                    shutil.copyfileobj(f_in, f_out, 1024 * 1024)
+            return True
+        except Exception as e:
+            self.log(f"[❌] 净化失败: {e}")
+            return False
+
+    def _make_temp_dir(self, base_dir):
+        """在缓存目录下建临时子目录，避免临时文件混进 .m4s 列表"""
+        try:
+            path = os.path.join(base_dir, ".bili_merge_tmp")
+            shutil.rmtree(path, ignore_errors=True)
+            os.makedirs(path, exist_ok=True)
+            return path
+        except Exception:
+            return tempfile.mkdtemp(prefix="bili_merge_")
+
+    def _prepare_danmaku(self, folder, tmp_dir):
+        """找 CID → 下载弹幕 XML → 转 ASS，成功返回 ass 路径，失败返回 None"""
+        dm_factory_path = resource_path(os.path.join("bin", "DanmakuFactory.exe"))
+        temp_xml = os.path.join(tmp_dir, "danmaku.xml")
+        temp_ass = os.path.join(tmp_dir, "danmaku.ass")
+
+        cid = None
+        entry_path = os.path.join(folder, ".entry.json")
+        if os.path.exists(entry_path):
+            try:
+                with open(entry_path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                cid = data.get("cid") or data.get("page_data", {}).get("cid")
+            except Exception:
+                pass
+
+        if not cid:
+            for info_file in ['.videoInfo', 'videoInfo.json']:
+                info_path = os.path.join(folder, info_file)
+                if not os.path.exists(info_path):
+                    continue
+                try:
+                    with open(info_path, 'r', encoding='utf-8') as f:
+                        content = f.read()
+                except Exception:
+                    continue
+                try:
+                    data = json.loads(content)
+                    cid = data.get("cid")
+                except json.JSONDecodeError:
+                    if content.startswith('000000000'):
+                        content = content[9:]
+                    match = re.search(r'"cid"\s*:\s*(\d+)', content)
+                    if match:
+                        cid = match.group(1)
+                except Exception:
+                    pass
+                if cid:
+                    break
+
+        if not cid:
+            self.log("[⚠️] 未找到CID，退化为普通合并。")
+            return None
+
+        if not os.path.exists(dm_factory_path):
+            self.log("[⚠️] bin 目录下缺少 DanmakuFactory.exe，退化为普通合并。")
+            return None
+
+        headers = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.bilibili.com/'}
+        try:
+            last_err = None
+            for _ in range(2):
+                try:
+                    response = requests.get(f"https://comment.bilibili.com/{cid}.xml",
+                                            headers=headers, timeout=15)
+                    last_err = None
+                    break
+                except Exception as e:
+                    last_err = e
+            if last_err:
+                raise last_err
+
+            if response.status_code != 200 or not response.content.startswith(b'<?xml'):
+                self.log("[⚠️] B站返回错误数据，退化为普通合并。")
+                return None
+
+            with open(temp_xml, 'wb') as f:
+                f.write(response.content)
+            self.log("[✅] 弹幕XML下载成功！")
+
+            dm_cmd = [dm_factory_path, "-i", temp_xml, "-o", temp_ass]
+            dm_result = subprocess.run(dm_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, encoding="utf-8", errors="ignore",
+                                       startupinfo=_get_startupinfo())
+            if dm_result.returncode == 0 and os.path.exists(temp_ass):
+                self.log("[✅] ASS字幕生成成功！")
+                return temp_ass
+
+            self.log("[⚠️] 弹幕转换失败，退化为普通合并。")
+            return None
+        except Exception as e:
+            self.log(f"[❌] 联网失败: {e}")
+            return None
+
+    def start_merge_thread(self):
+        folder = self.folder_path.get()
+        if not folder:
+            return messagebox.showwarning("提示", "请先选择文件夹！")
+        if self._busy:
+            return messagebox.showwarning("提示", "还有任务在进行中，请稍候。")
+
+        out_name = sanitize_filename(self.output_name.get())
+        if not out_name:
+            out_name = "合并完成"
+            self.output_name.set(out_name)
+
+        # 所有 Tk 变量都在主线程读好再传进线程，工作线程不碰控件和变量
+        to_download = bool(self.output_to_download.get())
+        opts = {
+            "danmaku": bool(self.include_danmaku.get()),
+            "audio_only": bool(self.extract_audio.get()),
+            "to_download": to_download,
+            "out_dir": self.download_dir.get().strip() if to_download else "",
+        }
+
+        self._busy = True
+        self.btn_start.configure(state="disabled", text="⏳ 处理中...")
+        self.log("\n--- 开始本地处理 ---")
+        threading.Thread(target=self.run_merge, args=(folder, out_name, opts), daemon=True).start()
+
+    def run_merge(self, folder, out_name, opts):
+        tmp_dir = None
+        try:
+            ffmpeg_path = resource_path(os.path.join("bin", "ffmpeg.exe"))
+            if not os.path.exists(ffmpeg_path):
+                self.log(f"[❌] 找不到内置 FFmpeg！\n路径: {ffmpeg_path}")
+                return
+
+            video_file, audio_file, how = pick_streams(folder)
+            self.log(f"[*] 识别方式：{how}")
+            self.log(f"[*] 视频流 -> {video_file}")
+            self.log(f"[*] 音频流 -> {audio_file}")
+
+            video_path = os.path.join(folder, video_file)
+            audio_path = os.path.join(folder, audio_file)
+
+            out_dir = folder
+            if opts.get("to_download"):
+                candidate = (opts.get("out_dir") or "").strip()
+                if candidate:
+                    try:
+                        os.makedirs(candidate, exist_ok=True)
+                        out_dir = candidate
+                    except Exception as e:
+                        self.log(f"[⚠️] 下载路径不可用（{e}），输出到缓存目录。")
+
+            tmp_dir = self._make_temp_dir(folder)
+            temp_video = os.path.join(tmp_dir, "video.m4s")
+            temp_audio = os.path.join(tmp_dir, "audio.m4s")
+
+            self.reset_progress()
+
+            if not opts.get("audio_only"):
+                self.log("[*] 正在净化视频流...")
+                if not self.clean_bilibili_m4s(video_path, temp_video):
+                    return
+
+            self.log("[*] 正在净化音频流...")
+            if not self.clean_bilibili_m4s(audio_path, temp_audio):
+                return
+
+            if opts.get("audio_only"):
+                self.log("[*] 已勾选仅提取音频，正在转换为 MP3...")
+                output_file = unique_path(os.path.join(out_dir, f"{out_name}.mp3"))
+                cmd = build_audio_cmd(ffmpeg_path, temp_audio, output_file)
+                rc, tail = self._run_ffmpeg(cmd)
+                if rc == 0:
+                    self._last_output_dir = out_dir
+                    self.log(f"[🎉] 提取成功！\n保存在: {output_file}")
+                    self.show_notification("提取完成", f"音频已保存为: {os.path.basename(output_file)}")
+                else:
+                    self.log(f"[❌] 提取失败: {tail}")
+                return
+
+            subtitle = None
+            ext = ".mkv" if opts.get("danmaku") else ".mp4"
+            if opts.get("danmaku"):
+                self.log("[*] 获取在线弹幕...")
+                subtitle = self._prepare_danmaku(folder, tmp_dir)
+                if subtitle is None:
+                    ext = ".mp4"
+
+            output_file = unique_path(os.path.join(out_dir, f"{out_name}{ext}"))
+            cmd = build_merge_cmd(ffmpeg_path, temp_video, temp_audio, output_file, subtitle)
+
+            self.log(f"[*] 正在调用 FFmpeg 合并为 {ext}...")
+            rc, tail = self._run_ffmpeg(cmd)
+
+            if rc != 0 and subtitle is not None:
+                self.log("[⚠️] 带弹幕的 MKV 封装失败，改用无弹幕 MP4 重试...")
+                try:
+                    if os.path.exists(output_file):
+                        os.remove(output_file)
+                except Exception:
+                    pass
+                ext = ".mp4"
+                output_file = unique_path(os.path.join(out_dir, f"{out_name}{ext}"))
+                cmd = build_merge_cmd(ffmpeg_path, temp_video, temp_audio, output_file)
+                rc, tail = self._run_ffmpeg(cmd)
+
+            if rc == 0:
+                self._last_output_dir = out_dir
+                self.log(f"[🎉] 合并成功！\n保存在: {output_file}")
+                self.show_notification("合并完成", f"视频已保存为: {os.path.basename(output_file)}")
+            else:
+                self.log(f"[❌] 合并失败: {tail}")
+        except ValueError as e:
+            self.log(f"[❌] {e}")
+        except Exception as e:
+            self.log(f"[❌] 处理异常: {e}")
+        finally:
+            if tmp_dir:
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+            self._busy = False
+            self.log("--- 执行结束 ---")
+            self.safe_ui(self.reset_btn)
+            self.safe_ui(lambda: self.progress_bar.set(0))
+
+    def reset_btn(self):
+        self.btn_start.configure(state="normal", text="🚀 开始执行")
+
+    # ================= 关闭窗口 =================
+    def _on_close(self):
+        if self._busy:
+            if not messagebox.askyesno("确认退出", "还有任务正在进行，退出会中断下载/合并。\n确定要退出吗？"):
+                return
+        proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        self._save_settings()
+        self.destroy()
+
+
+if __name__ == "__main__":
+    app = BiliMergeApp()
+    app.mainloop()

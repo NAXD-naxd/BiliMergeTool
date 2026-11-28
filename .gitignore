@@ -1,0 +1,36 @@
+# 构建产物
+build/
+dist/
+*.pkg
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# 外部程序：体积大、各有自己的许可证，不入库（见 Bin/README.md）
+Bin/*.exe
+Bin/*.dll
+Bin/*.zip
+
+# 合并 / 测试产物
+*.mp4
+*.mkv
+*.mp3
+*.m4a
+*.m4s
+*.ass
+*.flv
+temp_*
+.bili_merge_tmp/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# 本地配置
+settings.json
