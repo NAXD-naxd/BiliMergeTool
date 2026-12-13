@@ -1,0 +1,67 @@
+name: Bug 报告
+description: 合并失败、识别错流、界面卡住之类的问题
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        先把日志贴上来——窗口里那块黑底的文字就是，大部分问题看一眼日志就能定位。
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 窗口标题或 exe 文件属性里的版本号
+      placeholder: "3.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: 用的哪种方式
+      options:
+        - 打包好的 exe
+        - 从源码运行
+    validations:
+      required: true
+
+  - type: dropdown
+    id: scene
+    attributes:
+      label: 出问题的环节
+      options:
+        - 本地缓存合并
+        - 弹幕封装
+        - 仅提取音频
+        - 在线下载
+        - 程序起不来 / 界面问题
+        - 其它
+    validations:
+      required: true
+
+  - type: textarea
+    id: what
+    attributes:
+      label: 发生了什么
+      description: 期望的结果 vs 实际的结果
+      placeholder: |
+        期望：合并出带声音的 mp4
+        实际：提示合并失败，日志最后几行是 ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: log
+    attributes:
+      label: 日志
+      description: 直接粘黑底区域里的文字，不用精简
+      render: text
+    validations:
+      required: true
+
+  - type: input
+    id: env
+    attributes:
+      label: 系统
+      placeholder: "Windows 10 22H2 / Windows 11 24H2"

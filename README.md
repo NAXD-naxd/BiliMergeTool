@@ -1,8 +1,15 @@
-# B站缓存合并工具
+﻿# B站缓存合并工具（BiliMergeTool）
 
-把 B站 客户端 / App 缓存里的 `.m4s` 音视频流合成普通 MP4（或带弹幕的 MKV），顺便支持在线下载、仅提取音频。
+把 B站 客户端 / App 缓存里的 `.m4s` 音视频流合成普通 MP4（或带弹幕的 MKV），顺带支持在线下载、仅提取音频。
 
 纯 Python + CustomTkinter 写的单窗口小工具，打包成一个 exe，双击即用，不需要装 Python。
+
+[![release](https://img.shields.io/github/v/release/NAXD-naxd/BiliMergeTool?sort=semver&label=release)](https://github.com/NAXD-naxd/BiliMergeTool/releases)
+[![license](https://img.shields.io/github/license/NAXD-naxd/BiliMergeTool)](LICENSE)
+[![python](https://img.shields.io/badge/python-3.10%2B-blue)](BiliMergeTool.py)
+[![platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#)
+
+![界面截图](docs/screenshot.png)
 
 ## 功能
 
@@ -19,7 +26,7 @@
 
 ### 方式一：直接用打包好的 exe
 
-到 [Releases](../../releases) 下载 `B站缓存合并工具.exe`（约 80 MB，已内置 ffmpeg / yt-dlp / DanmakuFactory），双击运行。
+到 [Releases](https://github.com/NAXD-naxd/BiliMergeTool/releases) 下载 `B站缓存合并工具.exe`（约 80 MB，已内置 ffmpeg / yt-dlp / DanmakuFactory），双击运行。
 
 > 未做代码签名，首次运行 Windows SmartScreen 可能提示一次；PyInstaller + yt-dlp 的组合也偶尔被杀软误报，加信任即可。
 
@@ -31,9 +38,11 @@ python -m pip install customtkinter pillow requests winotify
 python BiliMergeTool.py
 ```
 
+需要 Python 3.10+。
+
 ## 使用说明
 
-**本地合并**
+### 本地合并
 
 1. 选择缓存目录——要一路选到**直接包含 `.m4s` 文件的那层**（通常是 `...\download\<id>\<cid>\`）
 2. 输出文件名会自动从 `.videoInfo` 里读标题，也可以勾「自定义名称」
@@ -49,9 +58,34 @@ python BiliMergeTool.py
 
 识别方式会写进日志，出问题先看那一行。
 
-**弹幕**：勾选「合并弹幕(MKV)」后，需要缓存目录里的 `.entry.json` 或 `.videoInfo` 能提供 CID。拿不到 CID、B站返回异常、ASS 转换失败，都会自动降级成普通 MP4，不会中断任务。
+### 弹幕
 
-**输出位置**：默认写在所选缓存目录里；勾选「输出到下载路径」则写到上面设置的下载文件夹。
+勾选「合并弹幕(MKV)」后，需要缓存目录里的 `.entry.json` 或 `.videoInfo` 能提供 CID。拿不到 CID、B站返回异常、ASS 转换失败，都会自动降级成普通 MP4，不会中断任务。
+
+### 在线下载
+
+贴链接 / `BV1xx411c7mD` / `av170001` 都行，回车或点「在线下载」。下载位置就是上面那条路径框。
+
+### 输出位置
+
+默认写在所选缓存目录里；勾选「输出到下载路径」则写到上面设置的下载文件夹。
+
+## 常见问题
+
+**选到哪一层目录？**
+选**直接放 `.m4s` 文件**的那一层。选上一层会提示「未找到任何 .m4s 文件」。
+
+**合并出来的视频没声音 / 画面不对？**
+看日志里的 `识别方式`：显示「文件体积」说明没识别出流 ID，两者体积接近时就可能挑错。换一个带流 ID 的缓存目录即可。
+
+**为什么勾了弹幕，输出还是 mp4？**
+拿不到 CID，或 B站弹幕接口返回异常，程序会降级成普通 MP4（日志里有 `⚠️` 提示）。
+
+**提示找不到 FFmpeg / yt-dlp？**
+源码运行时它们在 `Bin\`（相对当前目录）；打包后的 exe 用内置的。`yt-dlp` 支持外部覆盖：把新版 `yt-dlp.exe` 放到 exe 同目录，程序会优先用它，B站改接口时不用重新打包。
+
+**杀软报毒 / SmartScreen 拦截？**
+PyInstaller 单文件 + 网络下载类程序的老问题，没有签名必然出现，加信任即可。也可以直接跑源码。
 
 ## 构建
 
@@ -60,31 +94,50 @@ python -m pip install pyinstaller customtkinter pillow requests winotify
 python -m PyInstaller "B站缓存合并工具.spec" --noconfirm --clean
 ```
 
+或者一键：`powershell -ExecutionPolicy Bypass -File build.ps1`
+
 产物：`dist\B站缓存合并工具.exe`。
 
-`Bin\` 目录不随仓库提供（体积大，且各有各的许可证），按 `Bin\README.md` 自行下载放置。
-`yt-dlp` 支持外部覆盖：把新版 `yt-dlp.exe` 放在 exe 同目录，程序会优先用它——B站改接口时不用重新打包。
+`Bin\` 目录不随仓库提供（体积大，且各有各的许可证），按 [Bin/README.md](Bin/README.md) 自行下载放置。
 
 ## 测试
 
 测试会真的调用 ffmpeg，需要 `Bin\ffmpeg.exe` 就位：
 
 ```powershell
-python tests\test_core.py      # 流识别 / 工具函数 / 真实 ffmpeg 合并
+python tests\test_core.py      # 流识别 / 工具函数 / 真实 ffmpeg 合并（需要 ffprobe.exe）
 python tests\test_ui_flow.py   # 真建 GUI（隐藏窗口）跑完整流程：合并、提音频、弹幕降级、重名、输出路径
 ```
+
+也可以用环境变量指定 ffmpeg 位置，避免往 `Bin\` 里放东西：
+
+```powershell
+$env:BILI_FFMPEG  = "C:\ffmpeg\bin\ffmpeg.exe"
+$env:BILI_FFPROBE = "C:\ffmpeg\bin\ffprobe.exe"
+```
+
+`test_ui_flow.py` 需要一个可用的桌面会话（会建真实窗口，只是隐藏起来）；CI 里只跑 `test_core.py`。
 
 ## 项目结构
 
 ```
-BiliMergeTool.py           主程序（单文件，约 800 行）
-B站缓存合并工具.spec         PyInstaller 配置
+BiliMergeTool.py           主程序（单文件，约 900 行）
+B站缓存合并工具.spec        PyInstaller 配置
 version_info.txt           exe 版本信息资源
 favicon.ico                图标
+build.ps1                  一键打包脚本
 Bin/                       外部程序放这里（不入库）
+docs/screenshot.png        界面截图
 tests/                     测试脚本
-改动说明.md                 v3.0 → v3.1 的改动清单
+CHANGELOG.md               版本改动记录
 ```
+
+## 已知限制
+
+- 音频提取固定走 `libmp3lame -q:a 2`，AAC → MP3 是二次有损；要无损请自行改成 `-c:a copy` 输出 `.m4a`
+- AV1 / HEVC 直接封进 MP4，很老的播放器可能放不了
+- 只处理 B站 DASH 缓存的 `.m4s`；FLV 缓存、已加密的付费缓存不支持
+- 没有数字签名
 
 ## 第三方组件
 
@@ -100,15 +153,26 @@ tests/                     测试脚本
 | [requests](https://requests.readthedocs.io/) | 拉取弹幕 XML | Apache-2.0 | PyPI |
 | [winotify](https://github.com/versa-syahptr/winotify) | Windows 通知 | MIT | PyPI |
 
-> 如果要在 Releases 里分发**内置了 FFmpeg / DanmakuFactory 的 exe**，请注意这两个是 GPL 组件，
-> 需要一并提供许可证文本和对应源码的获取方式（通常就是在 README 里给出上面的官方链接）。
+> Releases 里内置了 FFmpeg / DanmakuFactory 的 exe 属于 GPL 组件的再分发：
+> 需要一并提供许可证文本和对应源码的获取方式，上面的官方链接即可满足。
+> 如果你要自己分发，请保留这一节。
 
 ## 免责声明
 
 - 本工具只做**格式转换**：把你自己设备上已经缓存好的文件合成可播放的 MP4，或者下载你有权观看的内容。
 - 请勿用于二次分发、商业用途或任何侵犯版权 / 平台条款的场景，后果自负。
-- 与 Bilibili 官方无关。
+- 与哔哩哔哩（Bilibili）官方无关。
 
 ## License
 
-[MIT](LICENSE)
+代码以 [MIT](LICENSE) 授权。
+
+图标 `favicon.ico` **不在 MIT 范围内**，其版权归原权利人所有；如果你要商用或再分发，请换成自己的图。
+
+---
+
+## English
+
+A small Windows GUI that merges Bilibili's cached DASH streams (`.m4s`) into a playable MP4/MKV, with optional danmaku subtitles, MP3 extraction, and online downloads via yt-dlp.
+
+Python + CustomTkinter, packaged as a single exe. Source is MIT-licensed; bundled FFmpeg / yt-dlp / DanmakuFactory keep their own licenses (see [Third-party components](#第三方组件)).

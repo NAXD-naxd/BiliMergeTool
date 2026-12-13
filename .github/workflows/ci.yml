@@ -1,0 +1,39 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**.md", "docs/**"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  core:
+    name: 核心测试（windows / py${{ matrix.python }}）
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: 安装 Python 依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install customtkinter pillow requests winotify
+
+      - name: 安装 FFmpeg
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          "BILI_FFMPEG=$((Get-Command ffmpeg).Source)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "BILI_FFPROBE=$((Get-Command ffprobe).Source)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: 跑 test_core.py
+        run: python tests/test_core.py

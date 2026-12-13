@@ -5,7 +5,8 @@
 
 | 文件名 | 下载地址 | 说明 |
 |---|---|---|
-| `ffmpeg.exe` | https://www.gyan.dev/ffmpeg/builds/ → 下 `ffmpeg-release-essentials.zip` → 解压取 `bin\ffmpeg.exe` | 合并/转码都用它，只要这一个 exe，不需要 `ffprobe.exe` |
+| `ffmpeg.exe` | https://www.gyan.dev/ffmpeg/builds/ → 下 `ffmpeg-release-essentials.zip` → 解压取 `bin\ffmpeg.exe` | 合并/转码都用它 |
+| `ffprobe.exe` | 同一个压缩包里的 `bin\ffprobe.exe` | **只有跑测试要用**，程序本身不调用，打包也不会打进去 |
 | `yt-dlp.exe` | https://github.com/yt-dlp/yt-dlp/releases/latest → `yt-dlp.exe` | 在线下载；更新频繁，B站改接口时换个新版本即可 |
 | `DanmakuFactory.exe` | https://github.com/hihkm/DanmakuFactory/releases → `DanmakuFactory.exe` | 弹幕 XML 转 ASS |
 
@@ -15,6 +16,7 @@
 Bin/
 ├── DanmakuFactory.exe
 ├── ffmpeg.exe
+├── ffprobe.exe      # 可选，仅测试用
 └── yt-dlp.exe
 ```
 

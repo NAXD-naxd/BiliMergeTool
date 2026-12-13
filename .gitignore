@@ -34,3 +34,8 @@ desktop.ini
 
 # 本地配置
 settings.json
+
+# 本地备份 / 临时截图
+_backup_*/
+_*.png
+*.log
