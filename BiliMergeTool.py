@@ -19,7 +19,7 @@ try:
 except ImportError:
     HAS_WINOTIFY = False
 
-APP_TITLE = "B站视频缓存工具"
+APP_TITLE = "B站缓存合并工具"
 APP_VERSION = "3.1"
 APP_ID = "BiliMergeTool.Desktop"
 

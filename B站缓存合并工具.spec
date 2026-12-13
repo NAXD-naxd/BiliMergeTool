@@ -26,6 +26,8 @@ a = Analysis(
         'numpy', 'numpy.*',
         'pandas', 'scipy', 'matplotlib', 'cv2', 'av', 'faster_whisper', 'ctranslate2',
         'IPython', 'pytest', 'setuptools', 'pip',
+        # 运行环境里装了但本程序用不到的包，避免被 hook 收进来白占体积
+        'cryptography', 'brotli', 'brotlicffi',
     ],
     noarchive=False,
     optimize=0,
