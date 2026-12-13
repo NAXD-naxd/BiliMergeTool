@@ -10,6 +10,13 @@ import subprocess
 PROJ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.chdir(PROJ)          # resource_path 在未打包时按当前目录找 bin/
 sys.path.insert(0, PROJ)
+
+# CI 的 Windows 控制台默认是 cp1252，直接 print 中文会 UnicodeEncodeError
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 import BiliMergeTool as M
 
 FFMPEG = os.environ.get("BILI_FFMPEG") or os.path.join(PROJ, "Bin", "ffmpeg.exe")
