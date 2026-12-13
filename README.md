@@ -5,6 +5,7 @@
 纯 Python + CustomTkinter 写的单窗口小工具，打包成一个 exe，双击即用，不需要装 Python。
 
 [![release](https://img.shields.io/github/v/release/NAXD-naxd/BiliMergeTool?sort=semver&label=release)](https://github.com/NAXD-naxd/BiliMergeTool/releases)
+[![tests](https://github.com/NAXD-naxd/BiliMergeTool/actions/workflows/ci.yml/badge.svg)](https://github.com/NAXD-naxd/BiliMergeTool/actions/workflows/ci.yml)
 [![license](https://img.shields.io/github/license/NAXD-naxd/BiliMergeTool)](LICENSE)
 [![python](https://img.shields.io/badge/python-3.10%2B-blue)](BiliMergeTool.py)
 [![platform](https://img.shields.io/badge/platform-Windows-lightgrey)](#)
