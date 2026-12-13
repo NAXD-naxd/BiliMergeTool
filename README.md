@@ -1,4 +1,4 @@
-﻿# B站缓存合并工具（BiliMergeTool）
+# B站缓存合并工具（BiliMergeTool）
 
 把 B站 客户端 / App 缓存里的 `.m4s` 音视频流合成普通 MP4（或带弹幕的 MKV），顺带支持在线下载、仅提取音频。
 
@@ -26,7 +26,7 @@
 
 ### 方式一：直接用打包好的 exe
 
-到 [Releases](https://github.com/NAXD-naxd/BiliMergeTool/releases) 下载 `B站缓存合并工具.exe`（约 80 MB，已内置 ffmpeg / yt-dlp / DanmakuFactory），双击运行。
+到 [Releases](https://github.com/NAXD-naxd/BiliMergeTool/releases) 下载 `BiliMergeTool-v3.1.0.exe`（约 80 MB，已内置 ffmpeg / yt-dlp / DanmakuFactory），双击运行——窗口标题是「B站缓存合并工具」。
 
 > 未做代码签名，首次运行 Windows SmartScreen 可能提示一次；PyInstaller + yt-dlp 的组合也偶尔被杀软误报，加信任即可。
 
