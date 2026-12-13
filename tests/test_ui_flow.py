@@ -12,7 +12,7 @@ os.chdir(PROJ)          # resource_path 在未打包时按当前目录找 bin/
 sys.path.insert(0, PROJ)
 import BiliMergeTool as M
 
-FFMPEG = os.path.join(PROJ, "Bin", "ffmpeg.exe")
+FFMPEG = os.environ.get("BILI_FFMPEG") or os.path.join(PROJ, "Bin", "ffmpeg.exe")
 failures = []
 
 

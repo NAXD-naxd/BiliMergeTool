@@ -10,10 +10,13 @@ sys.path.insert(0, PROJ)
 
 import BiliMergeTool as M
 
-FFMPEG = os.path.join(PROJ, "Bin", "ffmpeg.exe")
-FFPROBE = os.path.join(PROJ, "Bin", "ffprobe.exe")
+FFMPEG = os.environ.get("BILI_FFMPEG") or os.path.join(PROJ, "Bin", "ffmpeg.exe")
+FFPROBE = os.environ.get("BILI_FFPROBE") or os.path.join(PROJ, "Bin", "ffprobe.exe")
 
 failures = []
+
+if not os.path.exists(FFMPEG):
+    sys.exit(f"未找到 ffmpeg: {FFMPEG}\n把它放到 Bin\\ 下，或用环境变量 BILI_FFMPEG 指定路径。")
 
 
 def check(name, cond, extra=""):
@@ -128,10 +131,13 @@ try:
     check("合并命令不含字幕参数", "-map" not in cmd and "-c" in cmd)
     check("ffmpeg 合并成功", run(cmd))
 
-    probe = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "stream=codec_type",
-                            "-of", "csv=p=0", out], capture_output=True, text=True)
-    kinds = [x for x in probe.stdout.split() if x]
-    check("输出同时含视频和音频", "video" in kinds and "audio" in kinds, str(kinds))
+    if os.path.exists(FFPROBE):
+        probe = subprocess.run([FFPROBE, "-v", "error", "-show_entries", "stream=codec_type",
+                                "-of", "csv=p=0", out], capture_output=True, text=True)
+        kinds = [x for x in probe.stdout.split() if x]
+        check("输出同时含视频和音频", "video" in kinds and "audio" in kinds, str(kinds))
+    else:
+        print("  skip 输出同时含视频和音频（没找到 ffprobe，可用 BILI_FFPROBE 指定）")
 
     print("== 5. 命令拼装 ==")
     c_audio = M.build_audio_cmd(FFMPEG, ta, os.path.join(tmp, "a.mp3"))
