@@ -151,6 +151,42 @@ try:
     check("音频命令有 -vn/libmp3lame", "-vn" in c_audio and "libmp3lame" in c_audio)
     c_mkv = M.build_merge_cmd(FFMPEG, tv, ta, os.path.join(tmp, "x.mkv"), subtitle="s.ass")
     check("字幕命令 map 0/1/2 + c:s ass", c_mkv.count("-map") == 3 and "ass" in c_mkv)
+    print("== 6. 登录与清晰度 ==")
+    check("清晰度选项齐全",
+          all(q in M.QUALITY_LABELS for q in ("自动（最高画质）", "1080P 高清", "4K 超清")))
+    check("1080P 映射到 30080",
+          M.build_format_selector("1080P 高清") == "30080+ba/bv+ba/b")
+    check("4K 映射到 30120", M.build_format_selector("4K 超清") == "30120+ba/bv+ba/b")
+    check("自动 == 最高画质", M.build_format_selector("自动（最高画质）") == "bv+ba/b")
+    c_qual = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
+                                  True, "720P 高清", None)
+    check("下载命令带清晰度", c_qual[c_qual.index("-f") + 1] == "30064+ba/bv+ba/b")
+    c_cookie = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
+                                    True, "自动（最高画质）", "c.txt")
+    check("有 Cookie 时带 --cookies", "--cookies" in c_cookie and "c.txt" in c_cookie)
+    c_audio2 = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
+                                    False, "4K 超清", None)
+    check("仅音频模式忽略清晰度", "-x" in c_audio2 and "ba" in c_audio2)
+    ns = M.cookies_to_netscape({"SESSDATA": "abc"}, expiry=12345)
+    check("Netscape Cookie 格式正确",
+          ".bilibili.com\tTRUE\t/\tTRUE\t12345\tSESSDATA\tabc" in ns)
+
+    old_la = os.environ.get("LOCALAPPDATA")
+    try:
+        os.environ["LOCALAPPDATA"] = os.path.join(tmp, "la")
+        M.save_cookies({"SESSDATA": "test-secret"})
+        raw = open(M.cookies_path(), "rb").read()
+        if sys.platform == "win32":
+            check("Cookie 落盘已加密（不出现明文）", b"test-secret" not in raw, raw[:6])
+        check("Cookie 能读回", (M.load_cookies() or {}).get("SESSDATA") == "test-secret")
+        M.clear_cookies()
+        check("退出登录后 Cookie 被删", M.load_cookies() is None)
+    finally:
+        if old_la is None:
+            os.environ.pop("LOCALAPPDATA", None)
+        else:
+            os.environ["LOCALAPPDATA"] = old_la
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

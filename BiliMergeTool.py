@@ -8,10 +8,12 @@ import ctypes
 import tempfile
 import subprocess
 import threading
+import time
 import requests
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
 from PIL import Image
+from urllib.parse import urlparse, parse_qs
 
 try:
     from winotify import Notification, audio
@@ -20,7 +22,7 @@ except ImportError:
     HAS_WINOTIFY = False
 
 APP_TITLE = "B站缓存合并工具"
-APP_VERSION = "3.1"
+APP_VERSION = "3.2"
 APP_ID = "BiliMergeTool.Desktop"
 
 # B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
@@ -86,6 +88,200 @@ def save_settings(data):
             json.dump(data, f, ensure_ascii=False, indent=2)
     except Exception:
         pass
+
+
+# ================= B站登录（扫码）与清晰度 =================
+BILI_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/120.0 Safari/537.36")
+BILI_HEADERS = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
+BILI_QR_GENERATE = "https://passport.bilibili.com/x/passport-login/web/qrcode/generate?source=main-fe-header"
+BILI_QR_POLL = "https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key=%s&source=main-fe-header"
+BILI_NAV = "https://api.bilibili.com/x/web-interface/nav"
+COOKIE_NAMES = ("SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5", "sid")
+
+# 清晰度 -> B站 DASH 流 ID（yt-dlp 的 format_id）
+QUALITY_CHOICES = [
+    ("自动（最高画质）", None),
+    ("8K 超高清", "30127"),
+    ("4K 超清", "30120"),
+    ("1080P 60帧", "30112"),
+    ("1080P 高码率", "30077"),
+    ("1080P 高清", "30080"),
+    ("720P 高清", "30064"),
+    ("480P 标清", "30032"),
+    ("360P 流畅", "30016"),
+]
+QUALITY_LABELS = [q[0] for q in QUALITY_CHOICES]
+QUALITY_FORMAT_IDS = dict(QUALITY_CHOICES)
+
+
+def cookies_path():
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "BiliMergeTool", "cookies.dat")
+
+
+def _dpapi(protect, data):
+    """用 Windows DPAPI 加密/解密本机用户的数据；失败返回 None"""
+    if sys.platform != "win32" or not data:
+        return None
+    try:
+        class BLOB(ctypes.Structure):
+            _fields_ = [("cbData", ctypes.c_uint32), ("pbData", ctypes.c_void_p)]
+
+        fn = (ctypes.windll.crypt32.CryptProtectData if protect
+              else ctypes.windll.crypt32.CryptUnprotectData)
+        fn.argtypes = [ctypes.POINTER(BLOB), ctypes.c_wchar_p, ctypes.POINTER(BLOB),
+                       ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint32,
+                       ctypes.POINTER(BLOB)]
+        fn.restype = ctypes.c_int
+        buf = ctypes.create_string_buffer(data, len(data))
+        in_blob = BLOB(len(data), ctypes.cast(buf, ctypes.c_void_p))
+        out_blob = BLOB()
+        ok = fn(ctypes.byref(in_blob), None, None, None, None, 0,
+                ctypes.byref(out_blob))
+        if not ok:
+            return None
+        try:
+            return ctypes.string_at(out_blob.pbData, out_blob.cbData)
+        finally:
+            kernel32 = ctypes.windll.kernel32
+            kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+            kernel32.LocalFree.restype = ctypes.c_void_p
+            kernel32.LocalFree(out_blob.pbData)
+    except Exception:
+        return None
+
+
+def save_cookies(cookies):
+    data = json.dumps(cookies, ensure_ascii=False).encode("utf-8")
+    enc = _dpapi(True, data)
+    payload = (b"DPAPI1" + enc) if enc is not None else (b"PLAIN1" + data)
+    path = cookies_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as f:
+        f.write(payload)
+
+
+def load_cookies():
+    path = cookies_path()
+    if not os.path.isfile(path):
+        return None
+    try:
+        raw = open(path, "rb").read()
+        if raw[:6] == b"DPAPI1":
+            dec = _dpapi(False, raw[6:])
+            if dec is None:
+                return None
+            raw = dec
+        elif raw[:6] == b"PLAIN1":
+            raw = raw[6:]
+        else:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict) and data.get("SESSDATA"):
+            return data
+        return None
+    except Exception:
+        return None
+
+
+def clear_cookies():
+    try:
+        os.remove(cookies_path())
+    except OSError:
+        pass
+
+
+def cookies_to_netscape(cookies, expiry=None):
+    """转成 yt-dlp --cookies 读取的 Netscape 格式"""
+    if expiry is None:
+        expiry = int(time.time()) + 30 * 86400
+    lines = ["# Netscape HTTP Cookie File"]
+    for name, value in cookies.items():
+        if not value:
+            continue
+        lines.append("\t".join([".bilibili.com", "TRUE", "/", "TRUE",
+                                 str(expiry), name, str(value)]))
+    return "\n".join(lines) + "\n"
+
+
+def bili_qr_generate():
+    r = requests.get(BILI_QR_GENERATE, headers=BILI_HEADERS, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    if data.get("code") != 0:
+        raise RuntimeError("生成二维码失败：%s" % data.get("message"))
+    d = data.get("data") or {}
+    return d.get("url", ""), d.get("qrcode_key", "")
+
+
+def bili_qr_poll(qrcode_key):
+    r = requests.get(BILI_QR_POLL % qrcode_key, headers=BILI_HEADERS, timeout=15)
+    r.raise_for_status()
+    data = r.json()
+    if data.get("code") != 0:
+        return {"state": "error", "message": data.get("message", "未知错误")}
+    d = data.get("data") or {}
+    code = d.get("code")
+    if code == 0:
+        cookies = {}
+        qs = parse_qs(urlparse(d.get("url") or "").query)
+        for name in COOKIE_NAMES:
+            if name in qs and qs[name]:
+                cookies[name] = qs[name][0]
+            elif r.cookies.get(name):
+                cookies[name] = r.cookies.get(name)
+        return {"state": "ok", "cookies": cookies, "url": d.get("url")}
+    if code == 86101:
+        return {"state": "waiting", "message": "等待扫码"}
+    if code == 86090:
+        return {"state": "scanned", "message": "已扫码，请在手机上确认"}
+    if code == 86038:
+        return {"state": "expired", "message": "二维码已过期"}
+    return {"state": "error", "message": d.get("message") or ("code %s" % code)}
+
+
+def bili_nav(cookies):
+    """用 Cookie 查账号信息；登录失效返回 None"""
+    try:
+        r = requests.get(BILI_NAV, headers=BILI_HEADERS, cookies=cookies, timeout=15)
+        data = r.json()
+    except Exception:
+        return None
+    if data.get("code") != 0:
+        return None
+    d = data.get("data") or {}
+    if not d.get("isLogin"):
+        return None
+    return {"uname": d.get("uname") or "",
+            "vip": bool(d.get("vipStatus")),
+            "vip_type": d.get("vipType", 0)}
+
+
+def build_format_selector(quality_label):
+    """清晰度 -> yt-dlp -f 表达式；所选流不存在时自动回退到最高可用画质"""
+    fid = QUALITY_FORMAT_IDS.get(quality_label)
+    if fid:
+        return "%s+ba/bv+ba/b" % fid
+    return "bv+ba/b"
+
+
+def build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir, merge_av,
+                       quality_label="自动（最高画质）", cookie_file=None):
+    base = [ytdlp_path, "--no-playlist", "--newline"]
+    if cookie_file:
+        base += ["--cookies", cookie_file]
+    out_template = os.path.join(download_dir, "%(title)s.%(ext)s")
+    if merge_av:
+        cmd = base + ["-f", build_format_selector(quality_label),
+                      "--merge-output-format", "mp4",
+                      "--ffmpeg-location", ffmpeg_path,
+                      "-o", out_template, "--", url]
+    else:
+        cmd = base + ["-f", "ba", "-x", "--audio-format", "mp3",
+                      "--ffmpeg-location", ffmpeg_path,
+                      "-o", out_template, "--", url]
+    return cmd
 
 
 def sanitize_filename(name):
@@ -208,6 +404,138 @@ def _hms_to_seconds(h, m, s):
     return int(h) * 3600 + int(m) * 60 + float(s)
 
 
+class LoginDialog(ctk.CTkToplevel):
+    """B站扫码登录窗口：二维码登录，密码不经过本程序"""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.title("登录 B站")
+        self.geometry("360x480")
+        self.resizable(False, False)
+        self.transient(app)
+        try:
+            self.grab_set()
+        except Exception:
+            pass
+        self.qr_key = None
+        self._stop = False
+
+        ctk.CTkLabel(self, text="使用 B站 App 扫码登录",
+                     font=ctk.CTkFont(size=16, weight="bold")).pack(pady=(14, 6))
+        self.lbl_img = ctk.CTkLabel(self, text="", width=240, height=240)
+        self.lbl_img.pack(pady=4)
+        self.lbl_status = ctk.CTkLabel(self, text="正在获取二维码...", text_color="#6cb6ff")
+        self.lbl_status.pack(pady=(6, 2))
+        ctk.CTkLabel(self, text="登录后可下载 1080P 及以上清晰度与大会员内容。\n"
+                                "Cookie 仅保存在本机（Windows DPAPI 加密）",
+                     text_color="gray", justify="center",
+                     font=ctk.CTkFont(size=11)).pack(pady=(2, 8))
+        self.btn_refresh = ctk.CTkButton(self, text="刷新二维码", width=120, command=self.refresh)
+        self.btn_refresh.pack(pady=4)
+        ctk.CTkButton(self, text="关闭", width=120, fg_color="gray",
+                      command=self.close).pack(pady=4)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+
+    def refresh(self):
+        self.btn_refresh.configure(state="disabled")
+        self.lbl_status.configure(text="正在获取二维码...")
+        threading.Thread(target=self._fetch, daemon=True).start()
+
+    def _fetch(self):
+        try:
+            url, key = bili_qr_generate()
+        except Exception as e:
+            self._ui(lambda e=e: self.lbl_status.configure(text="获取二维码失败: %s" % e))
+            return
+        if not url or not key:
+            self._ui(lambda: self.lbl_status.configure(text="接口没有返回二维码"))
+            return
+        self.qr_key = key
+        try:
+            img = self._make_qr(url)
+        except Exception as e:
+            self._ui(lambda e=e: self.lbl_status.configure(text="生成二维码失败: %s" % e))
+            return
+
+        def show():
+            self.lbl_img.configure(image=img)
+            self.lbl_img.image = img
+            self.lbl_status.configure(text="请用 B站 App 扫一扫")
+            self.btn_refresh.configure(state="normal")
+
+        self._ui(show)
+        threading.Thread(target=self._poll_loop, args=(key,), daemon=True).start()
+
+    def _make_qr(self, text):
+        import qrcode
+        qr = qrcode.QRCode(border=2, box_size=6)
+        qr.add_data(text)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="black", back_color="white").convert("RGB")
+        return ctk.CTkImage(light_image=img, dark_image=img, size=(240, 240))
+
+    def _poll_loop(self, key):
+        while not self._stop:
+            time.sleep(2)
+            if self._stop:
+                break
+            try:
+                res = bili_qr_poll(key)
+            except Exception as e:
+                self._ui(lambda e=e: self.lbl_status.configure(text="轮询失败: %s" % e))
+                continue
+            st = res.get("state")
+            if st == "waiting":
+                self._ui(lambda: self.lbl_status.configure(text="等待扫码..."))
+            elif st == "scanned":
+                self._ui(lambda: self.lbl_status.configure(text="已扫码，请在手机上确认登录"))
+            elif st == "expired":
+                self._ui(lambda: self.lbl_status.configure(text="二维码已过期，请点刷新"))
+                break
+            elif st == "ok":
+                cookies = res.get("cookies") or {}
+                if not cookies.get("SESSDATA"):
+                    self._ui(lambda: self.lbl_status.configure(
+                        text="登录成功但没拿到 Cookie，请刷新重试"))
+                    break
+                try:
+                    save_cookies(cookies)
+                except Exception as e:
+                    self._ui(lambda e=e: self.lbl_status.configure(text="保存登录失败: %s" % e))
+                    break
+
+                def done():
+                    self.lbl_status.configure(text="登录成功！")
+                    self.app.refresh_login_state()
+                    self.after(600, self.close)
+
+                self._ui(done)
+                break
+            else:
+                msg = res.get("message") or "未知错误"
+                self._ui(lambda m=msg: self.lbl_status.configure(text="登录失败: %s" % m))
+                break
+
+    def _ui(self, fn):
+        try:
+            self.app.safe_ui(fn)
+        except Exception:
+            pass
+
+    def close(self):
+        self._stop = True
+        try:
+            self.grab_release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
 class BiliMergeApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -227,6 +555,7 @@ class BiliMergeApp(ctk.CTk):
         self.use_custom_name = ctk.BooleanVar(value=False)
         self.dl_merge = ctk.BooleanVar(value=True)
         self.output_to_download = ctk.BooleanVar(value=False)
+        self.quality = ctk.StringVar(value=QUALITY_LABELS[0])
 
         default_dl = os.path.join(os.path.expanduser("~"), "Desktop", "B站下载")
         self.download_dir = ctk.StringVar(value=default_dl)
@@ -268,6 +597,12 @@ class BiliMergeApp(ctk.CTk):
                     var.set(bool(data[key]))
                 except Exception:
                     pass
+        q = data.get("quality")
+        if q in QUALITY_LABELS:
+            try:
+                self.quality.set(q)
+            except Exception:
+                pass
 
     def _save_settings(self):
         save_settings({
@@ -276,6 +611,7 @@ class BiliMergeApp(ctk.CTk):
             "include_danmaku": bool(self.include_danmaku.get()),
             "extract_audio": bool(self.extract_audio.get()),
             "output_to_download": bool(self.output_to_download.get()),
+            "quality": self.quality.get(),
         })
 
     def setup_ui(self):
@@ -305,6 +641,23 @@ class BiliMergeApp(ctk.CTk):
         self.frame_dl_options.pack(fill="x", padx=20, pady=(2, 10))
         self.chk_dl_merge = ctk.CTkCheckBox(self.frame_dl_options, text="下载后自动合并为MP4 (取消勾选则仅下载并转换音频为MP3)", variable=self.dl_merge)
         self.chk_dl_merge.pack(side="left")
+
+        # 清晰度 + 登录
+        self.frame_quality = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_quality.pack(fill="x", padx=20, pady=(0, 8))
+        ctk.CTkLabel(self.frame_quality, text="清晰度:").pack(side="left")
+        self.opt_quality = ctk.CTkOptionMenu(self.frame_quality, values=QUALITY_LABELS,
+                                             variable=self.quality, width=170,
+                                             command=self._on_quality_change)
+        self.opt_quality.pack(side="left", padx=(6, 12))
+        self.lbl_login = ctk.CTkLabel(self.frame_quality, text="未登录", text_color="gray")
+        self.lbl_login.pack(side="left")
+        self.btn_login = ctk.CTkButton(self.frame_quality, text="登录 B站", width=80,
+                                       command=self.open_login_dialog)
+        self.btn_login.pack(side="right")
+        self.btn_logout = ctk.CTkButton(self.frame_quality, text="退出", width=55,
+                                        fg_color="gray", command=self.logout, state="disabled")
+        self.btn_logout.pack(side="right", padx=(0, 6))
 
         # 分割线
         ctk.CTkLabel(self, text="——————————————————— 或者合并本地缓存 ———————————————————", text_color="gray", fg_color="transparent").pack(pady=5)
@@ -372,9 +725,54 @@ class BiliMergeApp(ctk.CTk):
         self.progress_bar.set(0)
 
         # --- 日志输出区 ---
-        self.log_box = ctk.CTkTextbox(self, height=190, width=620, font=("Consolas", 13), text_color="#00FF00", fg_color="#1E1E1E")
+        self.log_box = ctk.CTkTextbox(self, height=150, width=620, font=("Consolas", 13), text_color="#00FF00", fg_color="#1E1E1E")
         self.log_box.pack(padx=20, pady=(8, 18), fill="both", expand=True)
         self.log("系统就绪。可自定义背景、在线下载或本地合并...\n")
+        self.refresh_login_state()
+
+    # ================= 登录 / 清晰度 =================
+    def _on_quality_change(self, _value):
+        self._save_settings()
+
+    def open_login_dialog(self):
+        try:
+            LoginDialog(self)
+        except Exception as e:
+            messagebox.showerror("登录", "打开登录窗口失败: %s" % e)
+
+    def refresh_login_state(self):
+        cookies = load_cookies()
+        if not cookies:
+            self.lbl_login.configure(text="未登录（1080P+ / 大会员不可用）", text_color="gray")
+            self.btn_login.configure(text="登录 B站", state="normal")
+            self.btn_logout.configure(state="disabled")
+            return
+        self.lbl_login.configure(text="已登录：读取中...", text_color="#6cb6ff")
+        self.btn_login.configure(text="切换账号", state="normal")
+        self.btn_logout.configure(state="normal")
+        threading.Thread(target=self._fetch_login_info, args=(cookies,),
+                         daemon=True).start()
+
+    def _fetch_login_info(self, cookies):
+        info = bili_nav(cookies)
+
+        def apply():
+            if info:
+                vip = "（大会员）" if info.get("vip") else ""
+                self.lbl_login.configure(
+                    text="已登录：%s%s" % (info.get("uname", ""), vip),
+                    text_color="#7FE08A")
+            else:
+                self.lbl_login.configure(
+                    text="已登录（Cookie 可能已失效，点登录重新扫码）",
+                    text_color="#f0ad4e")
+
+        self.safe_ui(apply)
+
+    def logout(self):
+        clear_cookies()
+        self.refresh_login_state()
+        self.log("[*] 已退出 B站 登录")
 
     # ================= 线程安全核心 =================
     def _drain_queues(self):
@@ -550,13 +948,16 @@ class BiliMergeApp(ctk.CTk):
 
         out_dir = self.download_dir.get().strip()
         merge_av = bool(self.dl_merge.get())
+        quality_label = self.quality.get()
 
         self._busy = True
         self.btn_download.configure(state="disabled", text="⏳ 下载中...")
         self.log("\n--- 开始在线下载 ---")
-        threading.Thread(target=self.run_download, args=(url, out_dir, merge_av), daemon=True).start()
+        threading.Thread(target=self.run_download,
+                         args=(url, out_dir, merge_av, quality_label), daemon=True).start()
 
-    def run_download(self, url, download_dir, merge_av):
+    def run_download(self, url, download_dir, merge_av, quality_label="自动（最高画质）"):
+        cookie_file = None
         try:
             ytdlp_path = find_ytdlp()
             ffmpeg_path = resource_path(os.path.join("bin", "ffmpeg.exe"))
@@ -575,19 +976,27 @@ class BiliMergeApp(ctk.CTk):
             self.log(f"[*] 正在解析: {url}")
             self.reset_progress()
 
-            base_cmd = [ytdlp_path, "--no-playlist", "--newline"]
-            out_template = os.path.join(download_dir, "%(title)s.%(ext)s")
+            cookies = load_cookies()
+            if cookies:
+                try:
+                    cookie_file = os.path.join(tempfile.gettempdir(),
+                                               "bili_merge_cookies_%d.txt" % os.getpid())
+                    with open(cookie_file, "w", encoding="utf-8", newline="\n") as f:
+                        f.write(cookies_to_netscape(cookies))
+                    self.log("[*] 已使用 B站 登录 Cookie（更高清晰度 / 大会员内容可用）")
+                except OSError as e:
+                    self.log("[!] 写临时 Cookie 文件失败: %s" % e)
+                    cookie_file = None
+            elif merge_av and quality_label != QUALITY_LABELS[0]:
+                self.log("[!] 未登录：1080P 及以上清晰度通常需要登录，会自动回退到可用画质")
 
             if merge_av:
-                self.log("[*] 模式：下载最高画质并合并为 MP4")
-                cmd = base_cmd + ["-f", "bv+ba/b", "--merge-output-format", "mp4",
-                                  "--ffmpeg-location", ffmpeg_path,
-                                  "-o", out_template, "--", url]
+                self.log("[*] 模式：下载「%s」并合并为 MP4" % quality_label)
             else:
                 self.log("[*] 模式：下载最高音质音频并转换为 MP3")
-                cmd = base_cmd + ["-f", "ba", "-x", "--audio-format", "mp3",
-                                  "--ffmpeg-location", ffmpeg_path,
-                                  "-o", out_template, "--", url]
+
+            cmd = build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir,
+                                     merge_av, quality_label, cookie_file)
 
             process = subprocess.Popen(
                 cmd,
@@ -630,6 +1039,11 @@ class BiliMergeApp(ctk.CTk):
         except Exception as e:
             self.log(f"[❌] 下载异常: {e}")
         finally:
+            if cookie_file:
+                try:
+                    os.remove(cookie_file)
+                except OSError:
+                    pass
             self._busy = False
             self.safe_ui(self.reset_download_btn)
             self.safe_ui(lambda: self.progress_bar.set(0))

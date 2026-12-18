@@ -18,7 +18,7 @@ a = Analysis(
         ('Bin/DanmakuFactory.exe', 'bin'),
         ('favicon.ico', '.'),
     ],
-    hiddenimports=[],
+    hiddenimports=['qrcode'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

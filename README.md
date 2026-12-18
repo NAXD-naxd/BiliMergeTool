@@ -17,7 +17,9 @@
 - **本地缓存合并**：选一个包含 `.m4s` 的文件夹，自动识别音视频流并合并为 MP4
 - **弹幕封装**：读 `.entry.json` / `.videoInfo` 拿到 CID → 拉在线弹幕 → 转 ASS → 封装成 MKV
 - **仅提取音频**：直接把音轨转成 MP3
-- **在线下载**：贴 B站链接 / `BV` 号 / `av` 号，调 yt-dlp 下最高画质（可只下音频）
+- **在线下载**：贴 B站链接 / `BV` 号 / `av` 号，调 yt-dlp 下载（可只下音频）
+- **清晰度选择**：自动（最高）/ 8K / 4K / 1080P 60帧 / 1080P 高码率 / 1080P / 720P / 480P / 360P
+- **B站扫码登录**：用 B站 App 扫码获取 Cookie，解锁 1080P 及以上和大会员内容；Cookie 用 Windows DPAPI 加密保存，可退出登录
 - **进度条**：解析 ffmpeg 的 `time=` 和 yt-dlp 的百分比
 - 同名输出自动加 `(1)`，不再静默覆盖
 - 设置持久化（下载路径、勾选状态）、完成后 Windows 通知、可换背景图
@@ -27,14 +29,14 @@
 
 ### 方式一：直接用打包好的 exe
 
-到 [Releases](https://github.com/NAXD-naxd/BiliMergeTool/releases) 下载 `BiliMergeTool-v3.1.0.exe`（约 80 MB，已内置 ffmpeg / yt-dlp / DanmakuFactory），双击运行——窗口标题是「B站缓存合并工具」。
+到 [Releases](https://github.com/NAXD-naxd/BiliMergeTool/releases) 下载 `BiliMergeTool-v3.2.0.exe`（约 80 MB，已内置 ffmpeg / yt-dlp / DanmakuFactory），双击运行——窗口标题是「B站缓存合并工具」。
 
 > 未做代码签名，首次运行 Windows SmartScreen 可能提示一次；PyInstaller + yt-dlp 的组合也偶尔被杀软误报，加信任即可。
 
 ### 方式二：从源码运行
 
 ```powershell
-python -m pip install customtkinter pillow requests winotify
+python -m pip install customtkinter pillow requests winotify qrcode
 # 然后把三个外部程序放到 Bin\ 目录，见 Bin\README.md
 python BiliMergeTool.py
 ```
@@ -67,6 +69,22 @@ python BiliMergeTool.py
 
 贴链接 / `BV1xx411c7mD` / `av170001` 都行，回车或点「在线下载」。下载位置就是上面那条路径框。
 
+### 登录与清晰度
+
+1080P 及以上、4K / 8K / HDR 和大会员内容需要登录**你自己的** B站 账号：
+
+1. 点「登录 B站」→ 弹出二维码窗口 → 用 B站 App 扫一扫并在手机上确认
+2. 登录成功后主界面显示昵称（大会员会标出来），下载时自动带上 Cookie
+3. 「清晰度」下拉可选：自动（最高）/ 8K / 4K / 1080P 60帧 / 1080P 高码率 / 1080P / 720P / 480P / 360P
+   - 所选清晰度不可用时会自动回退到最高可用画质
+4. 点「退出」删除本机保存的 Cookie
+
+登录只走 B站 官方扫码接口，**密码不经过本程序**；Cookie 存在
+`%LOCALAPPDATA%\BiliMergeTool\cookies.dat`，用 Windows DPAPI 按当前用户加密。
+下载时会生成一份临时 Cookie 文件交给 yt-dlp，任务结束即删除。
+
+请只下载你**有权观看**的内容（例如自己的大会员订阅），遵守平台条款与版权法。
+
 ### 输出位置
 
 默认写在所选缓存目录里；勾选「输出到下载路径」则写到上面设置的下载文件夹。
@@ -91,7 +109,7 @@ PyInstaller 单文件 + 网络下载类程序的老问题，没有签名必然�
 ## 构建
 
 ```powershell
-python -m pip install pyinstaller customtkinter pillow requests winotify
+python -m pip install pyinstaller customtkinter pillow requests winotify qrcode
 python -m PyInstaller "B站缓存合并工具.spec" --noconfirm --clean
 ```
 
@@ -153,6 +171,7 @@ CHANGELOG.md               版本改动记录
 | [Pillow](https://python-pillow.org/) | 背景图处理 | MIT-CMU | PyPI |
 | [requests](https://requests.readthedocs.io/) | 拉取弹幕 XML | Apache-2.0 | PyPI |
 | [winotify](https://github.com/versa-syahptr/winotify) | Windows 通知 | MIT | PyPI |
+| [qrcode](https://github.com/lincolnloop/python-qrcode) | 登录二维码生成 | BSD | PyPI |
 
 > Releases 里内置了 FFmpeg / DanmakuFactory 的 exe 属于 GPL 组件的再分发：
 > 需要一并提供许可证文本和对应源码的获取方式，上面的官方链接即可满足。
@@ -174,6 +193,6 @@ CHANGELOG.md               版本改动记录
 
 ## English
 
-A small Windows GUI that merges Bilibili's cached DASH streams (`.m4s`) into a playable MP4/MKV, with optional danmaku subtitles, MP3 extraction, and online downloads via yt-dlp.
+A small Windows GUI that merges Bilibili's cached DASH streams (`.m4s`) into a playable MP4/MKV, with optional danmaku subtitles, MP3 extraction, online downloads via yt-dlp, quality selection (360P–8K), and Bilibili QR-code login for higher resolutions.
 
 Python + CustomTkinter, packaged as a single exe. Source is MIT-licensed; bundled FFmpeg / yt-dlp / DanmakuFactory keep their own licenses (see [Third-party components](#第三方组件)).
