@@ -26,7 +26,7 @@ except ImportError:
     HAS_WINOTIFY = False
 
 APP_TITLE = "B站缓存合并工具"
-APP_VERSION = "3.3"
+APP_VERSION = "3.3.1"
 APP_ID = "BiliMergeTool.Desktop"
 
 # B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
@@ -261,6 +261,25 @@ def bili_nav(cookies):
     return {"uname": d.get("uname") or "",
             "vip": bool(d.get("vipStatus")),
             "vip_type": d.get("vipType", 0)}
+
+
+def parse_cookie_text(text):
+    """解析 'SESSDATA=..; bili_jct=..'（也认 Cookie: 前缀 / 多行），只取登录相关项"""
+    out = {}
+    if not text:
+        return out
+    text = text.strip()
+    if text.lower().startswith("cookie:"):
+        text = text[7:]
+    for part in re.split(r"[;\n\r]+", text):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        key, value = part.split("=", 1)
+        key, value = key.strip(), value.strip().strip('"')
+        if key in COOKIE_NAMES and value:
+            out[key] = value
+    return out
 
 
 def find_edge():
@@ -599,7 +618,7 @@ class LoginDialog(ctk.CTkToplevel):
         super().__init__(app)
         self.app = app
         self.title("登录 B站")
-        self.geometry("360x545")
+        self.geometry("360x680")
         self.resizable(False, False)
         self.transient(app)
         try:
@@ -631,8 +650,30 @@ class LoginDialog(ctk.CTkToplevel):
         self.btn_refresh.pack(side="left", padx=(0, 6))
         ctk.CTkButton(row, text="关闭", width=110, fg_color="gray",
                       command=self.close).pack(side="left")
+
+        ctk.CTkLabel(self, text="已在浏览器登录？复制 Cookie 粘贴到这里：", text_color="gray",
+                     font=ctk.CTkFont(size=11)).pack(pady=(6, 1))
+        self.entry_cookie = ctk.CTkEntry(
+            self, width=310, placeholder_text="SESSDATA=...; bili_jct=...; DedeUserID=...")
+        self.entry_cookie.pack(pady=(2, 2))
+        ctk.CTkButton(self, text="导入 Cookie", width=140,
+                      command=self.import_cookie).pack(pady=(0, 4))
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    def import_cookie(self):
+        data = parse_cookie_text(self.entry_cookie.get())
+        if not data.get("SESSDATA"):
+            self._set_status("没解析到 SESSDATA，请粘贴完整的 Cookie 字符串")
+            return
+        full = {k: data[k] for k in COOKIE_NAMES if data.get(k)}
+        try:
+            save_cookies(full)
+        except Exception as e:
+            self._set_status("保存登录失败: %s" % e)
+            return
+        self._log("[*] 已从手动粘贴导入 B站 Cookie")
+        self._login_done()
 
     # ---------- 浏览器登录（密码 / 短信验证码） ----------
     def browser_login(self):
@@ -653,19 +694,30 @@ class LoginDialog(ctk.CTkToplevel):
             self.btn_browser.configure(state="normal")
             return
         self._browser = browser
+        self._log("[*] 登录弹窗：已启动临时 Edge（CDP 端口 %d），请在弹出的窗口里登录" % browser.port)
         threading.Thread(target=self._browser_poll, args=(browser,), daemon=True).start()
+
+    def _log(self, msg):
+        try:
+            self.app.log(msg)
+        except Exception:
+            pass
 
     def _browser_poll(self, browser):
         self._ui(lambda: self._set_status(
-            "请在浏览器里用密码或短信验证码登录（完成后自动读取）"))
+            "请在刚刚弹出的 Edge 窗口里登录（密码或短信验证码），登录后自动读取"))
         end = time.time() + 300
+        detected = False
         while not self._stop and time.time() < end:
             if not browser.alive():
                 self._ui(lambda: self._set_status("浏览器已关闭，可重新点浏览器登录"))
+                self._log("[!] 临时浏览器已关闭，但没有检测到 B站 登录态")
                 break
             cookies = browser.read_cookies()
             if cookies and cookies.get("SESSDATA"):
+                detected = True
                 full = {k: cookies[k] for k in COOKIE_NAMES if cookies.get(k)}
+                self._log("[*] 检测到 B站 登录态（SESSDATA），正在保存...")
                 try:
                     save_cookies(full)
                 except Exception as e:
@@ -676,6 +728,12 @@ class LoginDialog(ctk.CTkToplevel):
                 self._ui(self._login_done)
                 return
             time.sleep(2)
+        if not detected and not self._stop:
+            if self._browser is not None and self._browser.alive():
+                self._log("[!] 浏览器登录等待超时（%d 秒）" % 300)
+                self._ui(lambda: self._set_status("等待超时，请重新点浏览器登录"))
+            elif self._browser is not None:
+                self._ui(lambda: self._set_status("浏览器已关闭，可重新点浏览器登录"))
         if self._browser is not None:
             try:
                 self._browser.close()
@@ -694,6 +752,14 @@ class LoginDialog(ctk.CTkToplevel):
     def _set_status(self, text):
         try:
             if self.winfo_exists():
+                self.lbl_status.configure(text=text)
+        except Exception:
+            pass
+
+    def _qr_status(self, text):
+        """二维码轮询的状态更新；浏览器登录进行中时不覆盖提示"""
+        try:
+            if self._browser is None and self.winfo_exists():
                 self.lbl_status.configure(text=text)
         except Exception:
             pass
@@ -756,11 +822,11 @@ class LoginDialog(ctk.CTkToplevel):
                 continue
             st = res.get("state")
             if st == "waiting":
-                self._ui(lambda: self.lbl_status.configure(text="等待扫码..."))
+                self._ui(lambda: self._qr_status("等待扫码..."))
             elif st == "scanned":
-                self._ui(lambda: self.lbl_status.configure(text="已扫码，请在手机上确认登录"))
+                self._ui(lambda: self._qr_status("已扫码，请在手机上确认登录"))
             elif st == "expired":
-                self._ui(lambda: self.lbl_status.configure(text="二维码已过期，请点刷新"))
+                self._ui(lambda: self._qr_status("二维码已过期，请点刷新"))
                 break
             elif st == "ok":
                 cookies = res.get("cookies") or {}
@@ -1038,8 +1104,9 @@ class BiliMergeApp(ctk.CTk):
                     text_color="#7FE08A")
             else:
                 self.lbl_login.configure(
-                    text="已登录（Cookie 可能已失效，点登录重新扫码）",
+                    text="已登录（Cookie 可能已失效，点登录重新登录）",
                     text_color="#f0ad4e")
+                self.log("[!] 读取账号信息失败：Cookie 可能已失效，请重新登录")
 
         self.safe_ui(apply)
 

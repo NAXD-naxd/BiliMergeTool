@@ -198,6 +198,10 @@ try:
           parsed == {"SESSDATA": "s", "bili_jct": "j"}, parsed)
     check("find_edge 能找到 Edge（或返回 None）",
           M.find_edge() is None or os.path.isfile(M.find_edge()), M.find_edge())
+    pc = M.parse_cookie_text("Cookie: SESSDATA=abc%2C1; bili_jct=xyz; DedeUserID=42")
+    check("手动粘贴解析 Cookie", pc == {"SESSDATA": "abc%2C1", "bili_jct": "xyz", "DedeUserID": "42"}, pc)
+    pc2 = M.parse_cookie_text("SESSDATA=abc\nbili_jct=xyz")
+    check("手动粘贴也认多行", pc2 == {"SESSDATA": "abc", "bili_jct": "xyz"}, pc2)
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

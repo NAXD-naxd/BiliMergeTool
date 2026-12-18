@@ -1,7 +1,7 @@
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 3, 0, 0),
-    prodvers=(3, 3, 0, 0),
+    filevers=(3, 3, 1, 0),
+    prodvers=(3, 3, 1, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -14,12 +14,12 @@ VSVersionInfo(
       StringTable('080404b0', [
         StringStruct('CompanyName', '个人项目'),
         StringStruct('FileDescription', 'B站缓存合并工具 - 缓存合并 / 在线下载 / 弹幕封装'),
-        StringStruct('FileVersion', '3.3.0.0'),
+        StringStruct('FileVersion', '3.3.1.0'),
         StringStruct('InternalName', 'BiliMergeTool'),
         StringStruct('LegalCopyright', '仅供个人学习使用'),
         StringStruct('OriginalFilename', 'B站缓存合并工具.exe'),
         StringStruct('ProductName', 'B站缓存合并工具'),
-        StringStruct('ProductVersion', '3.3.0.0')
+        StringStruct('ProductVersion', '3.3.1.0')
       ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
