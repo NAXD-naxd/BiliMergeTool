@@ -26,7 +26,7 @@ except ImportError:
     HAS_WINOTIFY = False
 
 APP_TITLE = "B站缓存合并工具"
-APP_VERSION = "3.3.1"
+APP_VERSION = "3.3.2"
 APP_ID = "BiliMergeTool.Desktop"
 
 # B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
@@ -117,6 +117,18 @@ QUALITY_CHOICES = [
 ]
 QUALITY_LABELS = [q[0] for q in QUALITY_CHOICES]
 QUALITY_FORMAT_IDS = dict(QUALITY_CHOICES)
+# 电影/番剧的画面高度常是 3840x1608、1920x804 这种宽银幕比例，
+# 选清晰度时先用流 ID 精确命中，命中不到再按高度上限回退，避免一选 1080P 就跳到 4K
+QUALITY_HEIGHT_CAPS = {
+    "8K 超高清": 4320,
+    "4K 超清": 2160,
+    "1080P 60帧": 1080,
+    "1080P 高码率": 1080,
+    "1080P 高清": 1080,
+    "720P 高清": 720,
+    "480P 标清": 480,
+    "360P 流畅": 360,
+}
 
 
 def cookies_path():
@@ -466,11 +478,17 @@ class BrowserLogin:
 
 
 def build_format_selector(quality_label):
-    """清晰度 -> yt-dlp -f 表达式；所选流不存在时自动回退到最高可用画质"""
+    """清晰度 -> yt-dlp -f 表达式。
+
+    顺序：精确流 ID（普通视频的 AVC 流）→ 该高度上限内优先 AVC → 该高度上限内任意编码 → 最高。
+    这样电影/番剧（宽银幕、流 ID 和普通视频不同）选 1080P 时也能拿到 1080P 一档，而不是直接跳到最高画质。
+    """
     fid = QUALITY_FORMAT_IDS.get(quality_label)
-    if fid:
-        return "%s+ba/bv+ba/b" % fid
-    return "bv+ba/b"
+    cap = QUALITY_HEIGHT_CAPS.get(quality_label)
+    if not fid or not cap:
+        return "bv+ba/b"
+    return ("%s+ba/bv*[height<=%d][vcodec^=avc1]+ba/"
+            "bv*[height<=%d]+ba/bv+ba/b" % (fid, cap, cap))
 
 
 def build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir, merge_av,

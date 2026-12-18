@@ -154,13 +154,18 @@ try:
     print("== 6. 登录与清晰度 ==")
     check("清晰度选项齐全",
           all(q in M.QUALITY_LABELS for q in ("自动（最高画质）", "1080P 高清", "4K 超清")))
-    check("1080P 映射到 30080",
-          M.build_format_selector("1080P 高清") == "30080+ba/bv+ba/b")
-    check("4K 映射到 30120", M.build_format_selector("4K 超清") == "30120+ba/bv+ba/b")
+    sel1080 = M.build_format_selector("1080P 高清")
+    check("1080P 优先 30080 + 高度回退",
+          sel1080.startswith("30080+ba/") and "[height<=1080]" in sel1080
+          and "[vcodec^=avc1]" in sel1080, sel1080)
+    sel4k = M.build_format_selector("4K 超清")
+    check("4K 优先 30120 + 高度回退",
+          sel4k.startswith("30120+ba/") and "[height<=2160]" in sel4k, sel4k)
     check("自动 == 最高画质", M.build_format_selector("自动（最高画质）") == "bv+ba/b")
     c_qual = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
                                   True, "720P 高清", None)
-    check("下载命令带清晰度", c_qual[c_qual.index("-f") + 1] == "30064+ba/bv+ba/b")
+    check("下载命令带清晰度", c_qual[c_qual.index("-f") + 1].startswith("30064+ba/"),
+          c_qual[c_qual.index("-f") + 1])
     c_cookie = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
                                     True, "自动（最高画质）", "c.txt")
     check("有 Cookie 时带 --cookies", "--cookies" in c_cookie and "c.txt" in c_cookie)
