@@ -172,6 +172,20 @@ try:
     c_audio2 = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
                                     False, "4K 超清", None)
     check("仅音频模式忽略清晰度", "-x" in c_audio2 and "ba" in c_audio2)
+    c_flac = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
+                                  False, "自动（最高画质）", None, "FLAC（无损，不转码）")
+    check("仅音频 FLAC 选 ba[acodec=flac] 并抽 flac",
+          "ba[acodec=flac]" in c_flac
+          and c_flac[c_flac.index("--audio-format") + 1] == "flac"
+          and "-x" in c_flac, c_flac)
+    c_mp3 = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
+                                 False, "自动（最高画质）", None, "MP3（有损）")
+    check("仅音频默认还是 MP3",
+          c_mp3[c_mp3.index("--audio-format") + 1] == "mp3"
+          and "ba[acodec=flac]" not in c_mp3, c_mp3)
+    c_raw = M.build_download_cmd("yt-dlp.exe", "ffmpeg.exe", "https://b23.tv/x", tmp,
+                                 False, "自动（最高画质）", None, "原样（不转码）")
+    check("回退模式不转码（无 -x）", "-x" not in c_raw and "ba" in c_raw, c_raw)
     ns = M.cookies_to_netscape({"SESSDATA": "abc"}, expiry=12345)
     check("Netscape Cookie 格式正确",
           ".bilibili.com\tTRUE\t/\tTRUE\t12345\tSESSDATA\tabc" in ns)

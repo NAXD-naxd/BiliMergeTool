@@ -2,6 +2,20 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [3.4.0] - 2026-12-18
+
+### 新增
+
+- **仅音频 · FLAC（无损，不转码）** 选项：取消勾选「合并为MP4」后，可在「仅音频格式」里选
+  - 用 `-f "ba[acodec=flac]" -x --audio-format flac`：源码流是 FLAC 时直接复制成 `.flac`，不重编码
+  - 没有 Hi-Res 流时自动回退：保存最高码率原始音频（AAC `.m4a`，不转码），日志提示
+  - 仍然保留「MP3（有损）」默认选项
+  - 选择会持久化到 settings.json
+
+### 测试
+
+- 新增 3 项：FLAC 选择器、默认 MP3、不转码回退命令
+
 ## [3.3.3] - 2026-12-18
 
 ### 改进

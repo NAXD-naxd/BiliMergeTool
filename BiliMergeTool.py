@@ -26,7 +26,7 @@ except ImportError:
     HAS_WINOTIFY = False
 
 APP_TITLE = "B站缓存合并工具"
-APP_VERSION = "3.3.3"
+APP_VERSION = "3.4.0"
 APP_ID = "BiliMergeTool.Desktop"
 
 # B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
@@ -116,6 +116,7 @@ QUALITY_CHOICES = [
     ("360P 流畅", "30016"),
 ]
 QUALITY_LABELS = [q[0] for q in QUALITY_CHOICES]
+AUDIO_FORMAT_LABELS = ["MP3（有损）", "FLAC（无损，不转码）"]
 QUALITY_FORMAT_IDS = dict(QUALITY_CHOICES)
 # 电影/番剧的画面高度常是 3840x1608、1920x804 这种宽银幕比例，
 # 选清晰度时先用流 ID 精确命中，命中不到再按高度上限回退，避免一选 1080P 就跳到 4K
@@ -492,20 +493,23 @@ def build_format_selector(quality_label):
 
 
 def build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir, merge_av,
-                       quality_label="自动（最高画质）", cookie_file=None):
+                       quality_label="自动（最高画质）", cookie_file=None,
+                       audio_format="MP3（有损）"):
     base = [ytdlp_path, "--no-playlist", "--newline"]
     if cookie_file:
         base += ["--cookies", cookie_file]
     out_template = os.path.join(download_dir, "%(title)s.%(ext)s")
+    ff = ["--ffmpeg-location", ffmpeg_path]
     if merge_av:
         cmd = base + ["-f", build_format_selector(quality_label),
-                      "--merge-output-format", "mp4",
-                      "--ffmpeg-location", ffmpeg_path,
-                      "-o", out_template, "--", url]
+                      "--merge-output-format", "mp4"] + ff + ["-o", out_template, "--", url]
+    elif "FLAC" in (audio_format or ""):
+        # 只接受 Hi-Res FLAC 流；没有的时候由 run_download 回退成「原样保存最佳音频」
+        cmd = base + ["-f", "ba[acodec=flac]", "-x", "--audio-format", "flac"] + ff + ["-o", out_template, "--", url]
+    elif "原样" in (audio_format or ""):
+        cmd = base + ["-f", "ba"] + ff + ["-o", out_template, "--", url]
     else:
-        cmd = base + ["-f", "ba", "-x", "--audio-format", "mp3",
-                      "--ffmpeg-location", ffmpeg_path,
-                      "-o", out_template, "--", url]
+        cmd = base + ["-f", "ba", "-x", "--audio-format", "mp3"] + ff + ["-o", out_template, "--", url]
     return cmd
 
 
@@ -914,6 +918,7 @@ class BiliMergeApp(ctk.CTk):
         self.dl_merge = ctk.BooleanVar(value=True)
         self.output_to_download = ctk.BooleanVar(value=False)
         self.quality = ctk.StringVar(value=QUALITY_LABELS[0])
+        self.audio_format = ctk.StringVar(value="MP3（有损）")
 
         default_dl = os.path.join(os.path.expanduser("~"), "Desktop", "B站下载")
         self.download_dir = ctk.StringVar(value=default_dl)
@@ -961,6 +966,12 @@ class BiliMergeApp(ctk.CTk):
                 self.quality.set(q)
             except Exception:
                 pass
+        af = data.get("audio_format")
+        if af in AUDIO_FORMAT_LABELS:
+            try:
+                self.audio_format.set(af)
+            except Exception:
+                pass
 
     def _save_settings(self):
         save_settings({
@@ -970,6 +981,7 @@ class BiliMergeApp(ctk.CTk):
             "extract_audio": bool(self.extract_audio.get()),
             "output_to_download": bool(self.output_to_download.get()),
             "quality": self.quality.get(),
+            "audio_format": self.audio_format.get(),
         })
 
     def setup_ui(self):
@@ -999,6 +1011,16 @@ class BiliMergeApp(ctk.CTk):
         self.frame_dl_options.pack(fill="x", padx=20, pady=(2, 10))
         self.chk_dl_merge = ctk.CTkCheckBox(self.frame_dl_options, text="下载后自动合并为MP4 (取消勾选则仅下载并转换音频为MP3)", variable=self.dl_merge)
         self.chk_dl_merge.pack(side="left")
+
+        self.frame_audio_fmt = ctk.CTkFrame(self, fg_color="transparent")
+        self.frame_audio_fmt.pack(fill="x", padx=20, pady=(0, 2))
+        ctk.CTkLabel(self.frame_audio_fmt, text="仅音频格式:").pack(side="left")
+        self.opt_audio_format = ctk.CTkOptionMenu(
+            self.frame_audio_fmt, values=AUDIO_FORMAT_LABELS,
+            variable=self.audio_format, width=190)
+        self.opt_audio_format.pack(side="left", padx=(6, 8))
+        ctk.CTkLabel(self.frame_audio_fmt, text="取消勾选「合并为MP4」时生效",
+                     text_color="gray").pack(side="left")
 
         # 清晰度 + 登录
         self.frame_quality = ctk.CTkFrame(self, fg_color="transparent")
@@ -1308,14 +1330,17 @@ class BiliMergeApp(ctk.CTk):
         out_dir = self.download_dir.get().strip()
         merge_av = bool(self.dl_merge.get())
         quality_label = self.quality.get()
+        audio_format = self.audio_format.get()
 
         self._busy = True
         self.btn_download.configure(state="disabled", text="⏳ 下载中...")
         self.log("\n--- 开始在线下载 ---")
         threading.Thread(target=self.run_download,
-                         args=(url, out_dir, merge_av, quality_label), daemon=True).start()
+                         args=(url, out_dir, merge_av, quality_label, audio_format),
+                         daemon=True).start()
 
-    def run_download(self, url, download_dir, merge_av, quality_label="自动（最高画质）"):
+    def run_download(self, url, download_dir, merge_av, quality_label="自动（最高画质）",
+                     audio_format="MP3（有损）"):
         cookie_file = None
         try:
             ytdlp_path = find_ytdlp()
@@ -1351,11 +1376,13 @@ class BiliMergeApp(ctk.CTk):
 
             if merge_av:
                 self.log("[*] 模式：下载「%s」并合并为 MP4" % quality_label)
+            elif "FLAC" in audio_format:
+                self.log("[*] 模式：仅音频 · 优先 Hi-Res FLAC（无损，不转码）")
             else:
                 self.log("[*] 模式：下载最高音质音频并转换为 MP3")
 
             cmd = build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir,
-                                     merge_av, quality_label, cookie_file)
+                                     merge_av, quality_label, cookie_file, audio_format)
 
             attempts = 3
             success = False
@@ -1399,7 +1426,11 @@ class BiliMergeApp(ctk.CTk):
                     elif "[download] Destination:" in line:
                         last_logged = -100
                     elif "[error]" in line.lower() or "ERROR:" in line:
-                        self.log(f"[!] {line.strip()[:160]}")
+                        s2 = line.strip()
+                        self.log(f"[!] {s2[:160]}")
+                        tail.append(s2)
+                        if len(tail) > 8:
+                            tail = tail[-8:]
                     else:
                         s2 = line.strip()
                         if s2:
@@ -1417,6 +1448,14 @@ class BiliMergeApp(ctk.CTk):
                 self.log("[!] yt-dlp 退出码 %d" % process.returncode)
                 for ln in tail[-5:]:
                     self.log("    %s" % ln[:200])
+
+                if (not merge_av and "FLAC" in (audio_format or "")
+                        and "requested format is not available" in " ".join(tail).lower()):
+                    self.log("[!] 这个视频没有 Hi-Res FLAC 流，改为保存最高码率原始音频（不转码）...")
+                    audio_format = "原样（不转码）"
+                    cmd = build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir,
+                                             merge_av, quality_label, cookie_file, audio_format)
+                    continue
                 if attempt < attempts:
                     time.sleep(2)
 
