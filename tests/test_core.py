@@ -187,6 +187,18 @@ try:
         else:
             os.environ["LOCALAPPDATA"] = old_la
 
+    print("== 7. 浏览器登录（密码 / 短信）==")
+    parsed = M.cookies_from_cdp([
+        {"name": "SESSDATA", "value": "s", "domain": ".bilibili.com"},
+        {"name": "bili_jct", "value": "j", "domain": ".bilibili.com"},
+        {"name": "other", "value": "x", "domain": ".bilibili.com"},
+        {"name": "SESSDATA", "value": "y", "domain": ".example.com"},
+    ])
+    check("CDP cookie 解析只取 B站登录项",
+          parsed == {"SESSDATA": "s", "bili_jct": "j"}, parsed)
+    check("find_edge 能找到 Edge（或返回 None）",
+          M.find_edge() is None or os.path.isfile(M.find_edge()), M.find_edge())
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

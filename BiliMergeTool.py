@@ -9,6 +9,10 @@ import tempfile
 import subprocess
 import threading
 import time
+import socket
+import base64
+import struct
+import urllib.request
 import requests
 import customtkinter as ctk
 from tkinter import filedialog, messagebox
@@ -22,7 +26,7 @@ except ImportError:
     HAS_WINOTIFY = False
 
 APP_TITLE = "B站缓存合并工具"
-APP_VERSION = "3.2"
+APP_VERSION = "3.3"
 APP_ID = "BiliMergeTool.Desktop"
 
 # B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
@@ -227,10 +231,11 @@ def bili_qr_poll(qrcode_key):
         cookies = {}
         qs = parse_qs(urlparse(d.get("url") or "").query)
         for name in COOKIE_NAMES:
-            if name in qs and qs[name]:
-                cookies[name] = qs[name][0]
-            elif r.cookies.get(name):
+            # 优先 Set-Cookie 的原始值（和浏览器实际发送的一致），没有再退到 URL 参数
+            if r.cookies.get(name):
                 cookies[name] = r.cookies.get(name)
+            elif name in qs and qs[name]:
+                cookies[name] = qs[name][0]
         return {"state": "ok", "cookies": cookies, "url": d.get("url")}
     if code == 86101:
         return {"state": "waiting", "message": "等待扫码"}
@@ -256,6 +261,189 @@ def bili_nav(cookies):
     return {"uname": d.get("uname") or "",
             "vip": bool(d.get("vipStatus")),
             "vip_type": d.get("vipType", 0)}
+
+
+def find_edge():
+    """找系统里的 Edge（Windows 10/11 自带）"""
+    candidates = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                     r"Microsoft\Edge\Application\msedge.exe"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+class MiniWebSocket:
+    """够用的最小 WebSocket 客户端（RFC6455），只用来调 CDP，纯标准库实现"""
+
+    def __init__(self, url):
+        rest = url[len("ws://"):]
+        hostport, path = rest.split("/", 1)
+        host, port = hostport.split(":")
+        self.s = socket.create_connection((host, int(port)), timeout=15)
+        self.s.settimeout(15)
+        key = base64.b64encode(os.urandom(16)).decode()
+        req = ("GET /%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\n"
+               "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
+               "Sec-WebSocket-Version: 13\r\n\r\n" % (path, hostport, key))
+        self.s.sendall(req.encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = self.s.recv(4096)
+            if not chunk:
+                raise ConnectionError("handshake closed")
+            buf += chunk
+        head, _, self.buf = buf.partition(b"\r\n\r\n")
+        if b"101" not in head.split(b"\r\n")[0]:
+            raise ConnectionError("bad handshake")
+        self._id = 0
+
+    def _recv_exact(self, n):
+        while len(self.buf) < n:
+            chunk = self.s.recv(65536)
+            if not chunk:
+                raise ConnectionError("closed")
+            self.buf += chunk
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def send(self, text):
+        data = text.encode()
+        mask = os.urandom(4)
+        n = len(data)
+        if n < 126:
+            header = bytes([0x81, 0x80 | n])
+        elif n < 65536:
+            header = bytes([0x81, 0x80 | 126]) + struct.pack(">H", n)
+        else:
+            header = bytes([0x81, 0x80 | 127]) + struct.pack(">Q", n)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+        self.s.sendall(header + mask + masked)
+
+    def recv(self):
+        while True:
+            h = self._recv_exact(2)
+            opcode = h[0] & 0x0F
+            masked = h[1] & 0x80
+            n = h[1] & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._recv_exact(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._recv_exact(8))[0]
+            m = self._recv_exact(4) if masked else None
+            payload = self._recv_exact(n)
+            if m:
+                payload = bytes(b ^ m[i % 4] for i, b in enumerate(payload))
+            if opcode == 9:
+                self.s.sendall(bytes([0x8A, 0x80 | len(payload)]) + os.urandom(4))
+                continue
+            return opcode, payload.decode("utf-8", "replace")
+
+    def call(self, method, params=None, timeout=15):
+        self._id += 1
+        self.send(json.dumps({"id": self._id, "method": method, "params": params or {}}))
+        end = time.time() + timeout
+        while time.time() < end:
+            op, text = self.recv()
+            if op != 1:
+                continue
+            try:
+                msg = json.loads(text)
+            except Exception:
+                continue
+            if msg.get("id") == self._id:
+                return msg
+        raise TimeoutError("CDP 调用超时: %s" % method)
+
+    def close(self):
+        try:
+            self.s.close()
+        except Exception:
+            pass
+
+
+def cookies_from_cdp(cookies):
+    """从 CDP 返回的 cookie 列表里挑出 B站 登录相关的"""
+    out = {}
+    for c in cookies or []:
+        domain = (c.get("domain") or "").lower()
+        name = c.get("name")
+        if "bilibili.com" in domain and name in COOKIE_NAMES and c.get("value"):
+            out[name] = c.get("value")
+    return out
+
+
+class BrowserLogin:
+    """用 Edge 的远程调试端口读登录后的 Cookie；密码/短信验证在官方页面里完成"""
+
+    def __init__(self, edge_path):
+        self.edge = edge_path
+        self.proc = None
+        self.port = None
+        self.profile = None
+
+    def start(self):
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        self.port = s.getsockname()[1]
+        s.close()
+        self.profile = tempfile.mkdtemp(prefix="bili_login_")
+        self.proc = subprocess.Popen(
+            [self.edge, "--remote-debugging-port=%d" % self.port,
+             "--user-data-dir=%s" % self.profile,
+             "--no-first-run", "--no-default-browser-check",
+             "https://passport.bilibili.com/login"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def read_cookies(self):
+        """连上 CDP 读全部 cookie；失败返回 None"""
+        try:
+            with urllib.request.urlopen(
+                    "http://127.0.0.1:%d/json/list" % self.port, timeout=2) as r:
+                targets = json.load(r)
+            wsurl = None
+            for t in targets:
+                if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
+                    wsurl = t["webSocketDebuggerUrl"]
+                    break
+            if not wsurl:
+                return None
+            ws = MiniWebSocket(wsurl)
+            try:
+                ws.call("Network.enable", timeout=5)
+                resp = ws.call("Network.getAllCookies", timeout=8)
+                raw = (resp.get("result") or {}).get("cookies") or []
+                return cookies_from_cdp(raw)
+            finally:
+                ws.close()
+        except Exception:
+            return None
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+        if self.profile:
+            # Edge 退出后可能还短暂占用文件，重试几次再删临时配置
+            for _ in range(6):
+                try:
+                    shutil.rmtree(self.profile)
+                    break
+                except OSError:
+                    time.sleep(0.3)
 
 
 def build_format_selector(quality_label):
@@ -411,7 +599,7 @@ class LoginDialog(ctk.CTkToplevel):
         super().__init__(app)
         self.app = app
         self.title("登录 B站")
-        self.geometry("360x480")
+        self.geometry("360x545")
         self.resizable(False, False)
         self.transient(app)
         try:
@@ -420,6 +608,7 @@ class LoginDialog(ctk.CTkToplevel):
             pass
         self.qr_key = None
         self._stop = False
+        self._browser = None
 
         ctk.CTkLabel(self, text="使用 B站 App 扫码登录",
                      font=ctk.CTkFont(size=16, weight="bold")).pack(pady=(14, 6))
@@ -428,15 +617,94 @@ class LoginDialog(ctk.CTkToplevel):
         self.lbl_status = ctk.CTkLabel(self, text="正在获取二维码...", text_color="#6cb6ff")
         self.lbl_status.pack(pady=(6, 2))
         ctk.CTkLabel(self, text="登录后可下载 1080P 及以上清晰度与大会员内容。\n"
-                                "Cookie 仅保存在本机（Windows DPAPI 加密）",
+                                "Cookie 仅保存在本机（Windows DPAPI 加密）；密码不经过本程序",
                      text_color="gray", justify="center",
                      font=ctk.CTkFont(size=11)).pack(pady=(2, 8))
-        self.btn_refresh = ctk.CTkButton(self, text="刷新二维码", width=120, command=self.refresh)
-        self.btn_refresh.pack(pady=4)
-        ctk.CTkButton(self, text="关闭", width=120, fg_color="gray",
-                      command=self.close).pack(pady=4)
+        self.btn_browser = ctk.CTkButton(
+            self, text="🌐 浏览器登录（密码 / 短信验证码）", width=240,
+            command=self.browser_login)
+        self.btn_browser.pack(pady=4)
+        ctk.CTkLabel(self, text="— 或 —", text_color="gray").pack(pady=(2, 0))
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(pady=4)
+        self.btn_refresh = ctk.CTkButton(row, text="刷新二维码", width=110, command=self.refresh)
+        self.btn_refresh.pack(side="left", padx=(0, 6))
+        ctk.CTkButton(row, text="关闭", width=110, fg_color="gray",
+                      command=self.close).pack(side="left")
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh()
+
+    # ---------- 浏览器登录（密码 / 短信验证码） ----------
+    def browser_login(self):
+        if self._browser is not None:
+            return
+        edge = find_edge()
+        if not edge:
+            self._set_status("没找到 Edge 浏览器（Windows 10/11 自带）")
+            return
+        self.btn_browser.configure(state="disabled")
+        self._set_status("正在打开浏览器...")
+        self._stop = False
+        browser = BrowserLogin(edge)
+        try:
+            browser.start()
+        except Exception as e:
+            self._set_status("启动浏览器失败: %s" % e)
+            self.btn_browser.configure(state="normal")
+            return
+        self._browser = browser
+        threading.Thread(target=self._browser_poll, args=(browser,), daemon=True).start()
+
+    def _browser_poll(self, browser):
+        self._ui(lambda: self._set_status(
+            "请在浏览器里用密码或短信验证码登录（完成后自动读取）"))
+        end = time.time() + 300
+        while not self._stop and time.time() < end:
+            if not browser.alive():
+                self._ui(lambda: self._set_status("浏览器已关闭，可重新点浏览器登录"))
+                break
+            cookies = browser.read_cookies()
+            if cookies and cookies.get("SESSDATA"):
+                full = {k: cookies[k] for k in COOKIE_NAMES if cookies.get(k)}
+                try:
+                    save_cookies(full)
+                except Exception as e:
+                    self._ui(lambda e=e: self._set_status("保存登录失败: %s" % e))
+                    break
+                browser.close()
+                self._browser = None
+                self._ui(self._login_done)
+                return
+            time.sleep(2)
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        self._ui(lambda: self._safe_btn_enable())
+
+    def _safe_btn_enable(self):
+        try:
+            if self.winfo_exists():
+                self.btn_browser.configure(state="normal")
+        except Exception:
+            pass
+
+    def _set_status(self, text):
+        try:
+            if self.winfo_exists():
+                self.lbl_status.configure(text=text)
+        except Exception:
+            pass
+
+    def _login_done(self):
+        try:
+            self.lbl_status.configure(text="登录成功！")
+            self.app.refresh_login_state()
+            self.after(600, self.close)
+        except Exception:
+            pass
 
     def refresh(self):
         self.btn_refresh.configure(state="disabled")
@@ -526,6 +794,12 @@ class LoginDialog(ctk.CTkToplevel):
 
     def close(self):
         self._stop = True
+        if self._browser is not None:
+            try:
+                self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
         try:
             self.grab_release()
         except Exception:
