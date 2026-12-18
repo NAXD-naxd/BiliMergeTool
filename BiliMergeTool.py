@@ -26,7 +26,7 @@ except ImportError:
     HAS_WINOTIFY = False
 
 APP_TITLE = "B站缓存合并工具"
-APP_VERSION = "3.3.2"
+APP_VERSION = "3.3.3"
 APP_ID = "BiliMergeTool.Desktop"
 
 # B站 DASH 流 ID（文件名形如 123456-1-30080.m4s）
@@ -1357,44 +1357,78 @@ class BiliMergeApp(ctk.CTk):
             cmd = build_download_cmd(ytdlp_path, ffmpeg_path, url, download_dir,
                                      merge_av, quality_label, cookie_file)
 
-            process = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                encoding="utf-8",
-                errors="ignore",
-                startupinfo=_get_startupinfo(),
-                bufsize=1,
-            )
-            self._proc = process
-            last_logged = -100
+            attempts = 3
+            success = False
+            for attempt in range(1, attempts + 1):
+                if attempt > 1:
+                    self.log("[*] 第 %d/%d 次重试（已下载的部分会自动续传）..." % (attempt, attempts))
 
-            for line in process.stdout:
-                m = _YTDLP_PCT_RE.search(line)
-                if m:
-                    pct = float(m.group(1))
-                    self.set_progress(pct)
-                    if pct - last_logged >= 10:
-                        last_logged = pct
-                        self.log(f"[*] 下载进度 {pct:.1f}%")
-                elif "[ExtractAudio]" in line:
-                    self.log("[*] yt-dlp 正在调用 ffmpeg 转换 MP3...")
-                elif "[Merger]" in line:
-                    self.log("[*] yt-dlp 正在合并音视频流...")
-                elif "[error]" in line.lower() or "ERROR:" in line:
-                    self.log(f"[!] {line.strip()[:160]}")
+                child_env = dict(os.environ)
+                child_env["PYTHONIOENCODING"] = "utf-8"
+                child_env["PYTHONUTF8"] = "1"
+                process = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    startupinfo=_get_startupinfo(),
+                    bufsize=1,
+                    env=child_env,
+                )
+                self._proc = process
+                last_logged = -100
+                tail = []
 
-            process.wait()
-            self._proc = None
+                for line in process.stdout:
+                    m = _YTDLP_PCT_RE.search(line)
+                    if m:
+                        pct = float(m.group(1))
+                        if pct < last_logged - 1:
+                            # 切到下一个流（视频下完开始下音频）时进度会回到 0
+                            last_logged = -100
+                        self.set_progress(pct)
+                        if pct - last_logged >= 10:
+                            last_logged = pct
+                            self.log(f"[*] 下载进度 {pct:.1f}%")
+                    elif "[ExtractAudio]" in line:
+                        self.log("[*] yt-dlp 正在调用 ffmpeg 转换 MP3...")
+                    elif "[Merger]" in line:
+                        self.log("[*] yt-dlp 正在合并音视频流...")
+                    elif "[download] Destination:" in line:
+                        last_logged = -100
+                    elif "[error]" in line.lower() or "ERROR:" in line:
+                        self.log(f"[!] {line.strip()[:160]}")
+                    else:
+                        s2 = line.strip()
+                        if s2:
+                            tail.append(s2)
+                            if len(tail) > 8:
+                                tail = tail[-8:]
 
-            if process.returncode == 0:
+                process.wait()
+                self._proc = None
+
+                if process.returncode == 0:
+                    success = True
+                    break
+
+                self.log("[!] yt-dlp 退出码 %d" % process.returncode)
+                for ln in tail[-5:]:
+                    self.log("    %s" % ln[:200])
+                if attempt < attempts:
+                    time.sleep(2)
+
+            if success:
                 self.set_progress(100)
                 self.log("[🎉] 下载成功！")
                 self._last_output_dir = download_dir
                 self.show_notification("下载完成", "文件已成功下载到指定文件夹！")
             else:
-                self.log("[❌] 下载失败。")
+                self.log("[❌] 下载失败（已尝试 %d 次）。" % attempts)
+                self.log("    已下载的 .part 文件保留着，重新点「在线下载」同一链接会自动续传；"
+                         "也可能是网络抖动或磁盘空间不够。")
         except Exception as e:
             self.log(f"[❌] 下载异常: {e}")
         finally:
